@@ -89,6 +89,89 @@ command = ["my-agent-acp", "--stdio"]
 | `GET /v1/sessions/{id}/stream` | 是 | 订阅 SSE 实时事件流（支持 `?after_seq=` 或 `Last-Event-ID` 断点续传） |
 | `DELETE /v1/sessions/{id}` | 是 | 停止会话；附加 `?purge=true` 时同时从 SQLite 彻底删除会话与事件 |
 
+## 客户端 CLI（`eucli-as`）
+
+`eucli-as` 是与服务端同仓库构建的轻量命令行客户端：每条命令向 stdout 输出**恰好一个 JSON 文档**（`watch` 例外，按行输出紧凑 NDJSON），诊断与错误统一封装，适合脚本与 AI 直接调用。
+
+### 编译
+
+```bash
+# 独立单二进制，不依赖运行中的服务端
+cargo build --locked --release --bin eucli-as
+./target/release/eucli-as --help
+
+# 在 eucli-cf 开发空间内隔离构建（产物写入运行区，不污染工作树）
+eucli-cf exec -- cargo build --locked --bin eucli-as
+```
+
+### 连接与鉴权优先级
+
+服务地址与 API Key 按以下顺序解析，先命中者生效：
+
+1. 命令行：`--server <URL>` / `--key <KEY>`
+2. 环境变量：`EUCLI_AS_SERVER` / `EUCLI_AS_KEY`（密钥还接受 `EUCLI_AGENT_SCHEDULER_API_KEY`）
+3. 本地配置：`eucli-as client set server|key|profile`
+4. 服务端生成的 `service-profile.json`（`--profile`，同时提供 `port` 与 `api_key`）
+5. 内置默认：`http://127.0.0.1:9380`（API Key 无默认值，缺失时鉴权接口会提前报错）
+
+- profile 路径优先级：`--profile` > `EUCLI_AS_PROFILE` > 本地配置中的 `profile_path` > 自动发现（`EUCLI_AGENT_SCHEDULER_DATA_DIR`、`EUCLI_CF_DATA_ROOT` 或当前目录 `.eucli-agent-scheduler-data/` 下的 `service-profile.json`）。
+- 本地配置文件默认位于 `%APPDATA%\eucli-as\config.json`（Windows）或 `$XDG_CONFIG_HOME/eucli-as/config.json`、`~/.config/eucli-as/config.json`（Unix）；可用 `--config` 或 `EUCLI_AS_CONFIG` 覆盖。
+- 全局选项 `--config`、`--server`、`--key`、`--profile`、`--pretty` 可放在子命令前后；`--pretty` 仅影响单 JSON 输出，`watch` 始终为紧凑 NDJSON。
+
+### 命令速查表
+
+| 命令 | 说明 |
+| --- | --- |
+| `client set server <URL>` / `client set key <KEY>` / `client set profile <PATH>` | 写入本地配置（不访问网络） |
+| `client show` | 展示本地配置，API Key 自动脱敏 |
+| `ping` | 健康检查（`GET /health`，无需鉴权） |
+| `agents` | 列出已注册 Agent 及其可用性 |
+| `session new --agent <ID> --cwd <PATH> [--name <NAME>] [--model <MODEL>] [--effort <EFFORT>] [--mode <MODE>] [--policy manual\|auto_approve\|auto_approve_reads\|auto_deny] [--idle-ttl <SECS>] [--env KEY=VALUE]...` | 创建会话 |
+| `session list [--state starting\|idle\|running\|waiting_permission\|stopping\|stopped\|error]` | 列出会话，可按状态过滤 |
+| `session show <ID>` | 会话记录、进度快照与排队提示词数 |
+| `session stop <ID> [--purge]` | 停止会话；`--purge` 同时删除其持久化事件 |
+| `prompt <ID> <TEXT> [--no-queue] [--wait] [--timeout <SECS>]` | 提交提示词（默认排队；`--no-queue` 在忙碌时直接报错）；`--wait` 阻塞至本回合结束（默认超时 300s） |
+| `watch <ID> [--after-seq <N>] [--until-idle] [--timeout <SECS>]` | 以 NDJSON 流式输出事件；`--until-idle` 在回合终止时退出 |
+| `cancel <ID>` | 取消当前运行中的回合 |
+| `approve <ID> <REQ_ID> [--option <OPTION_ID>]` / `deny <ID> <REQ_ID> [--option <OPTION_ID>]` | 允许 / 拒绝待审批的权限请求 |
+| `events <ID> [--after-seq <N>] [--limit <N>] [--raw]` | 查询持久化事件（默认 200 条，`--raw` 附带原始 ACP 载荷） |
+
+### AI 调用示例
+
+```bash
+# 服务端启动时生成 service-profile.json（含端口与密钥），也可用 client set / 环境变量连接
+PROFILE=.eucli-agent-scheduler-data/service-profile.json
+
+# 1. 确认服务与 Agent 就绪
+eucli-as --profile "$PROFILE" ping
+eucli-as --profile "$PROFILE" agents
+
+# 2. 创建会话（mock-acp 为内置测试 Agent，换成实际已注册的 Agent 即可；jq 仅用于取出会话 ID）
+SID=$(eucli-as --profile "$PROFILE" session new --agent mock-acp --cwd "$PWD" | jq -r .record.id)
+
+# 3. 发任务：--wait 阻塞到本回合结束，并返回 turn / stop_reason / usage
+eucli-as --profile "$PROFILE" prompt "$SID" "总结当前目录的改动" --wait --timeout 120
+
+#    也可以先入队，再用 watch 跟随 NDJSON 事件流（--until-idle 在回合结束或失败时退出）
+eucli-as --profile "$PROFILE" prompt "$SID" "继续"
+eucli-as --profile "$PROFILE" watch "$SID" --until-idle
+
+# 4. 查看输出与事件
+eucli-as --profile "$PROFILE" session show "$SID"
+eucli-as --profile "$PROFILE" events "$SID" --limit 50
+
+# 5. 处理审批、取消与停止
+eucli-as --profile "$PROFILE" approve "$SID" "$REQ_ID"
+eucli-as --profile "$PROFILE" cancel "$SID"
+eucli-as --profile "$PROFILE" session stop "$SID" --purge
+```
+
+### 输出与退出码
+
+- 成功：stdout 输出单个 JSON 对象；失败：stdout 输出 `{"status":"failed","code":"...","reason":"..."}`。
+- `watch` 每条事件输出一行紧凑 JSON（NDJSON）。
+- 退出码：`0` 成功；`1` 参数、配置、传输或服务端错误；`2` `prompt --wait` / `watch` 的回合失败、会话异常终止或等待超时。
+
 ## `eucli-cf` 开发与验证
 
 在 `eucli-cf` 开发空间内按标准工作流使用（构建与测试产物隔离至运行区，不污染工作树）：
@@ -96,4 +179,4 @@ command = ["my-agent-acp", "--stdio"]
 - `eucli-cf exec -- cargo clippy --all-targets --locked -- -D warnings`：静态检查
 - `eucli-cf exec -- cargo test --locked`：运行单元测试与集成 / E2E 测试
 - `eucli-cf instance start` / `eucli-cf instance stop`：启停隔离调试实例（自动生成含 `mock-acp` 的临时 `agents.toml`）
-- `eucli-cf verify`：执行正式构建（含 `eucli-agent-scheduler` 与 `mock_acp_agent`）、运行中实例 `/health` 与 `/v1/agents` 鉴权冒烟检查以及全套 `cargo test --locked`
+- `eucli-cf verify`：执行正式构建（含 `eucli-agent-scheduler`、`eucli-as` 与 `mock_acp_agent`）、运行中实例 `/health`、`/v1/agents` 鉴权以及 `eucli-as`（`ping` / `agents`）CLI 冒烟检查，并运行全套 `cargo test --locked`
