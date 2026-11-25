@@ -1,0 +1,124 @@
+# Built-in ACP agent registry for eucli-agent-scheduler.
+# Overrides or additions can be provided via <data_dir>/agents.toml or EUCLI_AGENT_SCHEDULER_AGENTS_FILE.
+
+[agents.claude]
+kind = "acp"
+command = ["claude-agent-acp"]
+requires = "claude"
+docs = "https://github.com/agentclientprotocol/claude-agent-acp"
+options = { model = "model", effort = "effort", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+modes = { read-only = "plan", workspace = "acceptEdits", full = "bypassPermissions" }
+
+[agents.codex]
+kind = "acp"
+command = ["codex-acp"]
+requires = "codex"
+docs = "https://github.com/agentclientprotocol/codex-acp"
+options = { model = "model", effort = "reasoning_effort", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+modes = { read-only = "read-only", workspace = "workspace-write", full = "agent-full-access" }
+reject = ["decline", "reject_permissions"]
+
+[agents.gemini]
+kind = "acp"
+command = ["gemini", "--acp"]
+requires = "gemini"
+docs = "https://github.com/google-gemini/gemini-cli"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = { read-only = "plan", workspace = "autoEdit", full = "yolo" }
+
+[agents.copilot]
+kind = "acp"
+command = ["copilot", "--acp", "--stdio"]
+requires = "copilot"
+docs = "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = { read-only = "https://agentclientprotocol.com/protocol/session-modes#plan", workspace = "https://agentclientprotocol.com/protocol/session-modes#agent", full = "https://agentclientprotocol.com/protocol/session-modes#autopilot" }
+
+[agents.opencode]
+kind = "acp"
+command = ["opencode", "acp"]
+requires = "opencode"
+docs = "https://opencode.ai/docs/acp/"
+options = { model = "model", effort = "variant", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "max", max = "max" }
+modes = { read-only = "plan", workspace = "build", full = "build" }
+
+[agents.cursor]
+kind = "acp"
+command = ["cursor-agent", "acp"]
+requires = "cursor-agent"
+docs = "https://cursor.com/docs/cli/acp"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = { read-only = "plan", workspace = "agent", full = "agent" }
+
+[agents.kilo]
+kind = "acp"
+command = ["kilo", "acp"]
+requires = "kilo"
+docs = "https://kilo.ai/docs/cli"
+options = { model = "model", effort = "variant", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "max", max = "max" }
+modes = { read-only = "plan", workspace = "code", full = "code" }
+
+[agents.droid]
+kind = "acp"
+command = ["droid", "exec", "--output-format", "acp"]
+requires = "droid"
+docs = "https://docs.factory.ai/cli/configuration/acp"
+options = { model = "model", effort = "reasoning_effort", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+modes = {}
+
+[agents.antigravity]
+kind = "acp"
+command = ["agy_acp_server"]
+requires = "agy_acp_server"
+docs = "https://antigravity.google/docs"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
+
+[agents.kimi]
+kind = "acp"
+command = ["kimi", "acp"]
+requires = "kimi"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
+
+[agents.qwen]
+kind = "acp"
+command = ["qwen", "--acp"]
+requires = "qwen"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
+
+[agents.goose]
+kind = "acp"
+command = ["goose", "acp"]
+requires = "goose"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
+
+[agents.kiro]
+kind = "acp"
+command = ["kiro-cli-chat", "acp"]
+requires = "kiro-cli-chat"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
+
+[agents.trae]
+kind = "acp"
+command = ["traecli", "acp", "serve"]
+requires = "traecli"
+options = { model = "model", mode = "mode" }
+effort = {}
+modes = {}
