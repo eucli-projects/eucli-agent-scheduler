@@ -54,9 +54,6 @@ pub struct Cli {
     /// Bearer API key.
     #[arg(long, global = true, value_name = "KEY")]
     key: Option<String>,
-    /// Path to the server-generated service-profile.json.
-    #[arg(long, global = true, value_name = "PATH")]
-    profile: Option<PathBuf>,
     /// Indent JSON output (watch always emits compact NDJSON).
     #[arg(long, global = true)]
     pretty: bool,
@@ -122,11 +119,6 @@ enum ClientTarget {
     Key {
         #[arg(value_name = "KEY")]
         key: String,
-    },
-    /// Set the service-profile.json path.
-    Profile {
-        #[arg(value_name = "PATH")]
-        path: PathBuf,
     },
 }
 
@@ -258,7 +250,6 @@ struct GlobalArgs {
     config_path: Option<PathBuf>,
     server: Option<String>,
     api_key: Option<String>,
-    profile_path: Option<PathBuf>,
     pretty: bool,
 }
 
@@ -270,7 +261,6 @@ impl Cli {
                 config_path: self.config,
                 server: self.server,
                 api_key: self.key,
-                profile_path: self.profile,
                 pretty: self.pretty,
             },
             self.command,
@@ -284,7 +274,6 @@ impl GlobalArgs {
             config_path: self.config_path.clone(),
             server: self.server.clone(),
             api_key: self.api_key.clone(),
-            profile_path: self.profile_path.clone(),
         }
     }
 
@@ -406,9 +395,6 @@ fn run_client(
                         ));
                     }
                     cfg.api_key = Some(key.to_string());
-                }
-                ClientTarget::Profile { path: profile_path } => {
-                    cfg.profile_path = Some(profile_path);
                 }
             }
             config::save_config_file(&path, &cfg)?;
@@ -747,18 +733,12 @@ mod tests {
             "http://127.0.0.1:9380",
             "--key",
             "secret",
-            "--profile",
-            "service-profile.json",
             "--pretty",
             "ping",
         ]);
         assert_eq!(cli.config.as_deref(), Some(Path::new("client.json")));
         assert_eq!(cli.server.as_deref(), Some("http://127.0.0.1:9380"));
         assert_eq!(cli.key.as_deref(), Some("secret"));
-        assert_eq!(
-            cli.profile.as_deref(),
-            Some(Path::new("service-profile.json"))
-        );
         assert!(cli.pretty);
         assert!(matches!(cli.command, Commands::Ping));
 
@@ -774,7 +754,7 @@ mod tests {
         assert_eq!(cli.server.as_deref(), Some("http://127.0.0.1:9380"));
         assert!(matches!(cli.command, Commands::Agents));
 
-        // `client set server|key|profile` and `client show`.
+        // `client set server|key` and `client show`.
         let cli = parse(&[
             "eucli-as",
             "client",
@@ -799,17 +779,6 @@ mod tests {
                         target: ClientTarget::Key { key },
                     },
             } => assert_eq!(key, "abc123"),
-            other => panic!("unexpected command: {other:?}"),
-        }
-
-        let cli = parse(&["eucli-as", "client", "set", "profile", "profile.json"]);
-        match cli.command {
-            Commands::Client {
-                command:
-                    ClientCommand::Set {
-                        target: ClientTarget::Profile { path },
-                    },
-            } => assert_eq!(path, PathBuf::from("profile.json")),
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -1053,6 +1022,15 @@ mod tests {
         assert!(
             Cli::try_parse_from(["eucli-as", "session", "list", "--state", "bogus"]).is_err()
         );
+
+        // The service-profile coupling is gone from the grammar: `--profile`
+        // and `client set profile` are no longer accepted.
+        assert!(
+            Cli::try_parse_from(["eucli-as", "--profile", "profile.json", "ping"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["eucli-as", "client", "set", "profile", "profile.json"]).is_err()
+        );
     }
 
     #[tokio::test]
@@ -1153,25 +1131,6 @@ mod tests {
         assert_eq!(view["api_key_preview"], "supe...-key");
         assert!(!String::from_utf8_lossy(&out).contains("super-secret-key"));
 
-        let profile_path = tmp.path().join("service-profile.json");
-        let mut out = Vec::new();
-        let code = execute(
-            [
-                "eucli-as",
-                "--config",
-                config_arg,
-                "client",
-                "set",
-                "profile",
-                profile_path.to_str().unwrap(),
-            ],
-            &mut out,
-        )
-        .await;
-        assert_eq!(code, ExitCode::SUCCESS);
-        let view: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(view["profile_path"], profile_path.to_str().unwrap());
-
         // `client show` reflects everything persisted so far, still masked.
         let mut out = Vec::new();
         let code = execute(
@@ -1184,7 +1143,6 @@ mod tests {
         assert_eq!(view["server"], "http://127.0.0.1:9380");
         assert_eq!(view["has_api_key"], true);
         assert_eq!(view["api_key_preview"], "supe...-key");
-        assert_eq!(view["profile_path"], profile_path.to_str().unwrap());
         assert!(!String::from_utf8_lossy(&out).contains("super-secret-key"));
 
         // The persisted file keeps the real key while the CLI never prints it.
@@ -1221,6 +1179,55 @@ mod tests {
         }
         let unchanged = config::load_config_file(&config_path).unwrap();
         assert_eq!(unchanged, stored);
+    }
+
+    #[tokio::test]
+    async fn missing_server_emits_config_error_json_with_exit_code_1() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("empty-client.json");
+        let config_arg = config_path.to_str().unwrap();
+
+        // A blank config file with no `--server` fails before any network I/O.
+        let mut out = Vec::new();
+        let code = execute(["eucli-as", "--config", config_arg, "ping"], &mut out).await;
+        assert_eq!(code, ExitCode::from(EXIT_ERROR));
+        let error: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(error["status"], "failed");
+        assert_eq!(error["code"], "config_error");
+        assert!(
+            error["reason"]
+                .as_str()
+                .unwrap()
+                .contains("missing server URL"),
+            "unexpected reason: {error}"
+        );
+
+        // With a server but no key, `/v1/*` commands fail early with an
+        // actionable config error instead of a server-side 401.
+        let mut out = Vec::new();
+        let code = execute(
+            [
+                "eucli-as",
+                "--config",
+                config_arg,
+                "--server",
+                "http://127.0.0.1:9",
+                "agents",
+            ],
+            &mut out,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(EXIT_ERROR));
+        let error: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(error["status"], "failed");
+        assert_eq!(error["code"], "config_error");
+        assert!(
+            error["reason"]
+                .as_str()
+                .unwrap()
+                .contains("missing API key"),
+            "unexpected reason: {error}"
+        );
     }
 
     #[tokio::test]

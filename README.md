@@ -27,7 +27,7 @@ cargo build --locked --release --bin eucli-agent-scheduler
 ./target/release/eucli-agent-scheduler
 ```
 
-服务启动后默认监听 `127.0.0.1:9380`，数据目录默认 `.eucli-agent-scheduler-data`。
+服务启动后默认监听 `127.0.0.1:9380`，数据目录默认为 `<可执行文件所在目录>/data`。
 
 ## 环境变量配置
 
@@ -35,7 +35,7 @@ cargo build --locked --release --bin eucli-agent-scheduler
 | --- | --- | --- | --- |
 | `EUCLI_AGENT_SCHEDULER_HOST` | — | `127.0.0.1` | HTTP 监听主机地址 |
 | `EUCLI_AGENT_SCHEDULER_PORT` | `EUCLI_CF_PORT_BASE` | `9380` | HTTP 监听端口（`1..=65535`） |
-| `EUCLI_AGENT_SCHEDULER_DATA_DIR` | `EUCLI_CF_DATA_ROOT` | `.eucli-agent-scheduler-data` | 数据目录（存放 `scheduler.db`、`service-profile.json` 等） |
+| `EUCLI_AGENT_SCHEDULER_DATA_DIR` | `EUCLI_CF_DATA_ROOT` | `<可执行文件所在目录>/data` | 数据目录（存放 `scheduler.db`、`service-profile.json` 等） |
 | `EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX` | `EUCLI_CF_INSTANCE_SUFFIX` | 无 | 实例身份后缀（须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，非法值拒绝启动） |
 | `EUCLI_AGENT_SCHEDULER_API_KEY` | — | 自动生成 | 显式覆盖 Bearer API Key（留空则自动生成或复用） |
 | `EUCLI_AGENT_SCHEDULER_MAX_SESSIONS` | — | `16` | 最大并发活跃会话数（正整数 `>= 1`） |
@@ -93,6 +93,8 @@ command = ["my-agent-acp", "--stdio"]
 
 `eucli-as` 是与服务端同仓库构建的轻量命令行客户端：每条命令向 stdout 输出**恰好一个 JSON 文档**（`watch` 例外，按行输出紧凑 NDJSON），诊断与错误统一封装，适合脚本与 AI 直接调用。
 
+`eucli-as` 与服务端本体完全解耦，采用**纯显式配置**（与 `eucli-cf` 客户端一致）：不扫描、不读取任何服务端文件，只需设置 `server` 与 `key`。
+
 ### 编译
 
 ```bash
@@ -104,25 +106,24 @@ cargo build --locked --release --bin eucli-as
 eucli-cf exec -- cargo build --locked --bin eucli-as
 ```
 
-### 连接与鉴权优先级
+### 连接与鉴权优先级（纯显式配置）
 
-服务地址与 API Key 按以下顺序解析，先命中者生效：
+服务地址与 API Key 按以下顺序解析，先命中者（非空 trim 后）生效：
 
 1. 命令行：`--server <URL>` / `--key <KEY>`
-2. 环境变量：`EUCLI_AS_SERVER` / `EUCLI_AS_KEY`（密钥还接受 `EUCLI_AGENT_SCHEDULER_API_KEY`）
-3. 本地配置：`eucli-as client set server|key|profile`
-4. 服务端生成的 `service-profile.json`（`--profile`，同时提供 `port` 与 `api_key`）
-5. 内置默认：`http://127.0.0.1:9380`（API Key 无默认值，缺失时鉴权接口会提前报错）
+2. 环境变量：`EUCLI_AS_SERVER` / `EUCLI_AS_KEY`
+3. 本地配置：`eucli-as client set server <URL>` / `eucli-as client set key <KEY>`
 
-- profile 路径优先级：`--profile` > `EUCLI_AS_PROFILE` > 本地配置中的 `profile_path` > 自动发现（`EUCLI_AGENT_SCHEDULER_DATA_DIR`、`EUCLI_CF_DATA_ROOT` 或当前目录 `.eucli-agent-scheduler-data/` 下的 `service-profile.json`）。
+- 服务地址没有内置默认值：三者都未配置时，任何命令都会以 `config_error` 失败（退出码 `1`），并提示 `--server` / `EUCLI_AS_SERVER` / `client set server`。
+- API Key 没有内置默认值：`ping`（`GET /health`）无需密钥即可运行；访问 `/v1/*` 的命令在缺失密钥时提前以 `config_error` 失败，并提示 `--key` / `EUCLI_AS_KEY` / `client set key`。
 - 本地配置文件默认位于 `%APPDATA%\eucli-as\config.json`（Windows）或 `$XDG_CONFIG_HOME/eucli-as/config.json`、`~/.config/eucli-as/config.json`（Unix）；可用 `--config` 或 `EUCLI_AS_CONFIG` 覆盖。
-- 全局选项 `--config`、`--server`、`--key`、`--profile`、`--pretty` 可放在子命令前后；`--pretty` 仅影响单 JSON 输出，`watch` 始终为紧凑 NDJSON。
+- 全局选项 `--config`、`--server`、`--key`、`--pretty` 可放在子命令前后；`--pretty` 仅影响单 JSON 输出，`watch` 始终为紧凑 NDJSON。
 
 ### 命令速查表
 
 | 命令 | 说明 |
 | --- | --- |
-| `client set server <URL>` / `client set key <KEY>` / `client set profile <PATH>` | 写入本地配置（不访问网络） |
+| `client set server <URL>` / `client set key <KEY>` | 写入本地配置（不访问网络） |
 | `client show` | 展示本地配置，API Key 自动脱敏 |
 | `ping` | 健康检查（`GET /health`，无需鉴权） |
 | `agents` | 列出已注册 Agent 及其可用性 |
@@ -139,31 +140,33 @@ eucli-cf exec -- cargo build --locked --bin eucli-as
 ### AI 调用示例
 
 ```bash
-# 服务端启动时生成 service-profile.json（含端口与密钥），也可用 client set / 环境变量连接
-PROFILE=.eucli-agent-scheduler-data/service-profile.json
+# 1. 纯显式配置：写入服务端地址与 Bearer 密钥（密钥由服务端“鉴权机制”生成并持久化）
+#    也可改用 --server / --key 或 EUCLI_AS_SERVER / EUCLI_AS_KEY 逐次传入
+eucli-as client set server http://127.0.0.1:9380
+eucli-as client set key "<API_KEY>"
 
-# 1. 确认服务与 Agent 就绪
-eucli-as --profile "$PROFILE" ping
-eucli-as --profile "$PROFILE" agents
+# 2. 确认服务与 Agent 就绪（ping 免鉴权，agents 需要 Key）
+eucli-as ping
+eucli-as agents
 
-# 2. 创建会话（mock-acp 为内置测试 Agent，换成实际已注册的 Agent 即可；jq 仅用于取出会话 ID）
-SID=$(eucli-as --profile "$PROFILE" session new --agent mock-acp --cwd "$PWD" | jq -r .record.id)
+# 3. 创建会话（mock-acp 为内置测试 Agent，换成实际已注册的 Agent 即可；jq 仅用于取出会话 ID）
+SID=$(eucli-as session new --agent mock-acp --cwd "$PWD" | jq -r .record.id)
 
-# 3. 发任务：--wait 阻塞到本回合结束，并返回 turn / stop_reason / usage
-eucli-as --profile "$PROFILE" prompt "$SID" "总结当前目录的改动" --wait --timeout 120
+# 4. 发任务：--wait 阻塞到本回合结束，并返回 turn / stop_reason / usage
+eucli-as prompt "$SID" "总结当前目录的改动" --wait --timeout 120
 
 #    也可以先入队，再用 watch 跟随 NDJSON 事件流（--until-idle 在回合结束或失败时退出）
-eucli-as --profile "$PROFILE" prompt "$SID" "继续"
-eucli-as --profile "$PROFILE" watch "$SID" --until-idle
+eucli-as prompt "$SID" "继续"
+eucli-as watch "$SID" --until-idle
 
-# 4. 查看输出与事件
-eucli-as --profile "$PROFILE" session show "$SID"
-eucli-as --profile "$PROFILE" events "$SID" --limit 50
+# 5. 查看输出与事件
+eucli-as session show "$SID"
+eucli-as events "$SID" --limit 50
 
-# 5. 处理审批、取消与停止
-eucli-as --profile "$PROFILE" approve "$SID" "$REQ_ID"
-eucli-as --profile "$PROFILE" cancel "$SID"
-eucli-as --profile "$PROFILE" session stop "$SID" --purge
+# 6. 处理审批、取消与停止
+eucli-as approve "$SID" "$REQ_ID"
+eucli-as cancel "$SID"
+eucli-as session stop "$SID" --purge
 ```
 
 ### 输出与退出码

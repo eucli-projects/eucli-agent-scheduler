@@ -50,15 +50,7 @@ const WATCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// `eucli-as` resolves its server URL and API key through a precedence chain
 /// that includes these variables; clearing them keeps every invocation bound to
 /// the isolated temporary config file.
-const ISOLATED_ENV_VARS: [&str; 7] = [
-    "EUCLI_AS_CONFIG",
-    "EUCLI_AS_PROFILE",
-    "EUCLI_AS_SERVER",
-    "EUCLI_AS_KEY",
-    "EUCLI_AGENT_SCHEDULER_API_KEY",
-    "EUCLI_AGENT_SCHEDULER_DATA_DIR",
-    "EUCLI_CF_DATA_ROOT",
-];
+const ISOLATED_ENV_VARS: [&str; 3] = ["EUCLI_AS_CONFIG", "EUCLI_AS_SERVER", "EUCLI_AS_KEY"];
 
 /// Borrow a temporary path as a command-line argument.
 fn path_arg(path: &Path) -> &str {
@@ -223,7 +215,7 @@ struct TestServer {
     workspace_dir: TempDir,
     client_dir: TempDir,
     config_path: PathBuf,
-    profile_path: PathBuf,
+    port: u16,
     api_key: String,
     manager: SessionManager,
     shutdown_tx: oneshot::Sender<()>,
@@ -269,8 +261,9 @@ impl TestServer {
         )
         .expect("initialize AuthConfig");
 
-        let profile_path = config.data_dir.join("service-profile.json");
-        let profile_raw = std::fs::read_to_string(&profile_path)
+        // The server still publishes its generated Bearer key; the harness
+        // feeds it to `eucli-as` explicitly, exactly like an operator would.
+        let profile_raw = std::fs::read_to_string(config.data_dir.join("service-profile.json"))
             .expect("the server must generate service-profile.json on startup");
         let profile: Value =
             serde_json::from_str(&profile_raw).expect("parse service-profile.json");
@@ -300,12 +293,17 @@ impl TestServer {
             workspace_dir,
             client_dir,
             config_path,
-            profile_path,
+            port: addr.port(),
             api_key,
             manager,
             shutdown_tx,
             server_task,
         }
+    }
+
+    /// Explicit base URL for the running instance.
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
     }
 
     /// Stop the HTTP server gracefully, release every SQLite handle, and delete
@@ -393,37 +391,61 @@ where
 async fn cli_binary_config_health_and_auth_flow() {
     let server = TestServer::start().await;
     let cli = CliHarness::new(server.config_path.clone());
-    let profile_arg = path_arg(&server.profile_path);
-    assert!(
-        server
-            .data_dir
-            .path()
-            .join("service-profile.json")
-            .is_file(),
-        "the scheduler must publish its service profile in the data dir"
-    );
+    let server_url = server.base_url();
 
-    // 1. `client set profile` persists the path and prints a masked view.
-    let set_output = cli.run(&["client", "set", "profile", profile_arg]).await;
+    // 1. `client set server` persists the explicit server URL.
+    let set_output = cli.run(&["client", "set", "server", &server_url]).await;
     assert!(
         !set_output.stdout.contains(server.api_key.as_str()),
-        "`client set profile` must never print the service API key"
+        "`client set server` must never print the service API key"
     );
     let view = set_output.expect_success();
     assert_eq!(view["config_path"], json!(path_arg(&server.config_path)));
-    assert_eq!(view["profile_path"], json!(profile_arg));
+    assert_eq!(view["server"], json!(server_url));
     assert_eq!(view["has_api_key"], false);
     assert!(
         view.get("api_key_preview").is_none(),
         "no API key is stored in the client config yet: {view}"
     );
 
-    // 2. `client show` reads the very same file back.
-    let shown = cli.run(&["client", "show"]).await.expect_success();
-    assert_eq!(shown["config_path"], json!(path_arg(&server.config_path)));
-    assert_eq!(shown["profile_path"], json!(profile_arg));
+    // 2. `client set key` stores the key and only ever prints it masked.
+    let set_key_output = cli.run(&["client", "set", "key", &server.api_key]).await;
+    assert!(
+        !set_key_output.stdout.contains(server.api_key.as_str()),
+        "`client set key` must never print the raw API key"
+    );
+    let view = set_key_output.expect_success();
+    assert_eq!(view["has_api_key"], true);
+    let preview = view["api_key_preview"]
+        .as_str()
+        .expect("a stored key must produce a preview")
+        .to_string();
+    // The generated key is hex, so byte slicing is char-safe here.
+    let expected_preview = format!(
+        "{}...{}",
+        &server.api_key[..4],
+        &server.api_key[server.api_key.len() - 4..]
+    );
+    assert_eq!(preview, expected_preview);
+    assert!(!preview.contains(server.api_key.as_str()));
 
-    // `ping` resolves host, port, and key from service-profile.json alone.
+    // 3. `client show` reads the very same file back, still masked.
+    let shown_output = cli.run(&["client", "show"]).await;
+    assert!(
+        !shown_output.stdout.contains(server.api_key.as_str()),
+        "`client show` must never print the raw API key"
+    );
+    let shown = shown_output.expect_success();
+    assert_eq!(shown["config_path"], json!(path_arg(&server.config_path)));
+    assert_eq!(shown["server"], json!(server_url));
+    assert_eq!(shown["has_api_key"], true);
+    assert_eq!(shown["api_key_preview"], json!(preview));
+    assert!(
+        shown.get("profile_path").is_none(),
+        "the client config view no longer exposes a profile path: {shown}"
+    );
+
+    // `ping` uses the explicitly configured server and needs no API key.
     let health = cli.run(&["ping"]).await.expect_success();
     assert_eq!(health["status"], "ok");
     assert_eq!(health["service"], "eucli-agent-scheduler");
@@ -439,7 +461,7 @@ async fn cli_binary_config_health_and_auth_flow() {
     assert_eq!(unauthorized["code"], "unauthorized");
     assert_eq!(unauthorized["http_status"], 401);
 
-    // The profile key authenticates the same call and lists mock-acp.
+    // The configured key authenticates the same call and lists mock-acp.
     let agents = cli.run(&["agents"]).await.expect_success();
     let mock_agent = agents["agents"]
         .as_array()
@@ -457,7 +479,10 @@ async fn cli_binary_config_health_and_auth_flow() {
 async fn cli_binary_session_lifecycle_prompt_watch_permission_cancel_and_purge() {
     let server = TestServer::start().await;
     let cli = CliHarness::new(server.config_path.clone());
-    cli.run(&["client", "set", "profile", path_arg(&server.profile_path)])
+    cli.run(&["client", "set", "server", &server.base_url()])
+        .await
+        .expect_success();
+    cli.run(&["client", "set", "key", &server.api_key])
         .await
         .expect_success();
 
@@ -701,4 +726,38 @@ async fn cli_binary_session_lifecycle_prompt_watch_permission_cancel_and_purge()
     assert_eq!(missing["http_status"], 404);
 
     server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_binary_missing_server_and_key_are_config_errors() {
+    let client_dir = tempdir().expect("create temporary client config dir");
+    let cli = CliHarness::new(client_dir.path().join("empty-client.json"));
+
+    // A blank config file without `--server`: `ping` fails fast, no network I/O.
+    let error = cli.run(&["ping"]).await.expect_failure(1);
+    assert_eq!(error["status"], "failed");
+    assert_eq!(error["code"], "config_error");
+    let reason = error["reason"]
+        .as_str()
+        .expect("config errors must carry a reason");
+    assert!(
+        reason.contains("missing server URL"),
+        "unexpected reason: {reason}"
+    );
+
+    // With an explicit server but no key, `/v1/*` commands fail before any
+    // request is sent instead of surfacing a server-side 401.
+    cli.run(&["client", "set", "server", "http://127.0.0.1:9"])
+        .await
+        .expect_success();
+    let error = cli.run(&["agents"]).await.expect_failure(1);
+    assert_eq!(error["status"], "failed");
+    assert_eq!(error["code"], "config_error");
+    let reason = error["reason"]
+        .as_str()
+        .expect("config errors must carry a reason");
+    assert!(
+        reason.contains("missing API key"),
+        "unexpected reason: {reason}"
+    );
 }
