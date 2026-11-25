@@ -1,12 +1,14 @@
 //! Client configuration loading, persistence, and connection resolution for
 //! the `eucli-as` command-line client.
 //!
-//! The module owns three responsibilities:
+//! The module owns exactly two responsibilities:
 //! 1. Locating, reading, and atomically persisting the local client config file.
-//! 2. Discovering the server-generated `service-profile.json` (port + API key).
-//! 3. Resolving the effective server URL and API key through a strict precedence
-//!    chain: command-line overrides > environment > config file > service
-//!    profile > built-in defaults.
+//! 2. Resolving the effective server URL and API key through a strict precedence
+//!    chain: command-line overrides > environment > config file.
+//!
+//! `eucli-as` stays fully decoupled from the server: it never scans for or reads
+//! server-generated files. The connection is always explicit, mirroring the
+//! `eucli-cf` client model where only `server` and `key` exist.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -14,27 +16,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::ServiceProfile;
 use crate::cli::CliError;
 
 /// Environment variable selecting the local client config file.
 const ENV_CONFIG: &str = "EUCLI_AS_CONFIG";
-/// Environment variable selecting a `service-profile.json` file.
-const ENV_PROFILE: &str = "EUCLI_AS_PROFILE";
 /// Environment variable overriding the server base URL.
 const ENV_SERVER: &str = "EUCLI_AS_SERVER";
-/// Primary environment variable overriding the API key.
+/// Environment variable overriding the API key.
 const ENV_KEY: &str = "EUCLI_AS_KEY";
-/// Fallback environment variable overriding the API key.
-const ENV_SCHEDULER_KEY: &str = "EUCLI_AGENT_SCHEDULER_API_KEY";
-/// Data-root environment variables searched for a generated service profile.
-const ENV_DATA_DIRS: [&str; 2] = ["EUCLI_AGENT_SCHEDULER_DATA_DIR", "EUCLI_CF_DATA_ROOT"];
-/// Profile file name written by the server inside its data directory.
-const SERVICE_PROFILE_FILE: &str = "service-profile.json";
-/// Local data directory used when the server runs from the current directory.
-const LOCAL_DATA_DIR: &str = ".eucli-agent-scheduler-data";
-/// Server base URL used when nothing else is configured.
-const DEFAULT_SERVER: &str = "http://127.0.0.1:9380";
 /// Config file used when no user config directory can be determined.
 const FALLBACK_CONFIG_FILE: &str = ".eucli-as-config.json";
 
@@ -45,8 +34,6 @@ pub struct ClientConfigFile {
     pub server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_path: Option<PathBuf>,
 }
 
 /// Connection settings supplied directly on the command line.
@@ -55,7 +42,6 @@ pub struct ClientOverrides {
     pub config_path: Option<PathBuf>,
     pub server: Option<String>,
     pub api_key: Option<String>,
-    pub profile_path: Option<PathBuf>,
 }
 
 /// Effective connection settings after applying the precedence chain.
@@ -65,7 +51,6 @@ pub struct ResolvedConnection {
     pub server: String,
     pub api_key: Option<String>,
     pub config_path: PathBuf,
-    pub profile_path: Option<PathBuf>,
 }
 
 impl ResolvedConnection {
@@ -74,7 +59,7 @@ impl ResolvedConnection {
         match self.api_key.as_deref() {
             Some(key) if !key.trim().is_empty() => Ok(key),
             _ => Err(CliError::Config(
-                "missing API key: pass --key, set EUCLI_AS_KEY, run 'eucli-as client set key <KEY>', or point --profile to service-profile.json"
+                "missing API key: pass --key, set EUCLI_AS_KEY, or run 'eucli-as client set key <KEY>'"
                     .to_string(),
             )),
         }
@@ -90,8 +75,6 @@ pub struct ClientConfigView {
     pub has_api_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_preview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_path: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +276,6 @@ pub fn build_config_view(path: PathBuf, cfg: &ClientConfigFile) -> ClientConfigV
             .map(str::to_string),
         has_api_key: api_key.is_some(),
         api_key_preview: api_key.map(mask_api_key),
-        profile_path: cfg.profile_path.clone(),
     }
 }
 
@@ -309,8 +291,11 @@ pub fn resolve_connection(overrides: &ClientOverrides) -> Result<ResolvedConnect
 /// Resolve the effective connection settings from an injectable environment.
 ///
 /// Precedence for both the server URL and the API key is:
-/// command-line override > environment > config file > service profile >
-/// built-in default (server) / none (API key).
+/// command-line override > environment > config file.
+///
+/// The server URL is mandatory: when all three sources are empty, resolution
+/// fails with an actionable [`CliError::Config`] instead of guessing a default.
+/// The API key stays optional so unauthenticated endpoints (`ping`) work.
 pub fn resolve_connection_with<F>(
     overrides: &ClientOverrides,
     get_env: F,
@@ -324,137 +309,53 @@ where
         .unwrap_or_else(|| default_config_path_with(&get_env));
     let cfg = load_config_file(&config_path)?;
 
-    let (profile_path, profile) = match load_selected_profile(overrides, &cfg, &get_env)? {
-        Some((path, profile)) => (Some(path), Some(profile)),
-        None => (None, None),
-    };
-
-    let server = normalize_server_url(&select_server(overrides, &cfg, profile.as_ref(), &get_env))?;
-    let api_key = select_api_key(overrides, &cfg, profile.as_ref(), &get_env);
+    let server = select_server(overrides, &cfg, &get_env)
+        .ok_or_else(missing_server_error)
+        .and_then(|server| normalize_server_url(&server))?;
+    let api_key = select_api_key(overrides, &cfg, &get_env);
 
     Ok(ResolvedConnection {
         server,
         api_key,
         config_path,
-        profile_path,
     })
 }
 
-/// Locate and load the service profile, if one is configured or discoverable.
-///
-/// Explicitly configured paths (override, environment, or config file) must
-/// exist and parse; auto-discovered paths are only read when present.
-fn load_selected_profile<F>(
-    overrides: &ClientOverrides,
-    cfg: &ClientConfigFile,
-    get_env: &F,
-) -> Result<Option<(PathBuf, ServiceProfile)>, CliError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(path) = explicit_profile_path(overrides, cfg, get_env) {
-        let profile = read_service_profile(&path)?;
-        return Ok(Some((path, profile)));
-    }
-
-    match discover_profile_path(get_env) {
-        Some(path) => {
-            let profile = read_service_profile(&path)?;
-            Ok(Some((path, profile)))
-        }
-        None => Ok(None),
-    }
-}
-
-fn explicit_profile_path<F>(
-    overrides: &ClientOverrides,
-    cfg: &ClientConfigFile,
-    get_env: &F,
-) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    overrides
-        .profile_path
-        .clone()
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| env_value(get_env, ENV_PROFILE).map(PathBuf::from))
-        .or_else(|| {
-            cfg.profile_path
-                .clone()
-                .filter(|path| !path.as_os_str().is_empty())
-        })
-}
-
-fn discover_profile_path<F>(get_env: &F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    for var in ENV_DATA_DIRS {
-        if let Some(dir) = env_value(get_env, var) {
-            let candidate = PathBuf::from(dir).join(SERVICE_PROFILE_FILE);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    let local = PathBuf::from(LOCAL_DATA_DIR).join(SERVICE_PROFILE_FILE);
-    local.is_file().then_some(local)
-}
-
-fn read_service_profile(path: &Path) -> Result<ServiceProfile, CliError> {
-    let raw = fs::read_to_string(path).map_err(|source| {
-        CliError::Config(format!(
-            "failed to read service profile {}: {source}",
-            path.display()
-        ))
-    })?;
-    serde_json::from_str(&raw).map_err(|source| {
-        CliError::Config(format!(
-            "invalid service profile JSON in {}: {source}",
-            path.display()
-        ))
-    })
+/// Error reported when no source provides a server URL.
+fn missing_server_error() -> CliError {
+    CliError::Config(
+        "missing server URL: pass --server, set EUCLI_AS_SERVER, or run 'eucli-as client set server <URL>'"
+            .to_string(),
+    )
 }
 
 fn select_server<F>(
     overrides: &ClientOverrides,
     cfg: &ClientConfigFile,
-    profile: Option<&ServiceProfile>,
-    get_env: &F,
-) -> String
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let profile_server = profile.map(|profile| format!("http://127.0.0.1:{}", profile.port));
-    first_present([
-        overrides.server.as_deref().and_then(trimmed_owned),
-        env_value(get_env, ENV_SERVER),
-        cfg.server.as_deref().and_then(trimmed_owned),
-        profile_server,
-    ])
-    .unwrap_or_else(|| DEFAULT_SERVER.to_string())
-}
-
-fn select_api_key<F>(
-    overrides: &ClientOverrides,
-    cfg: &ClientConfigFile,
-    profile: Option<&ServiceProfile>,
     get_env: &F,
 ) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let profile_key = profile
-        .map(|profile| profile.api_key.as_str())
-        .and_then(trimmed_owned);
+    first_present([
+        overrides.server.as_deref().and_then(trimmed_owned),
+        env_value(get_env, ENV_SERVER),
+        cfg.server.as_deref().and_then(trimmed_owned),
+    ])
+}
+
+fn select_api_key<F>(
+    overrides: &ClientOverrides,
+    cfg: &ClientConfigFile,
+    get_env: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     first_present([
         overrides.api_key.as_deref().and_then(trimmed_owned),
         env_value(get_env, ENV_KEY),
-        env_value(get_env, ENV_SCHEDULER_KEY),
         cfg.api_key.as_deref().and_then(trimmed_owned),
-        profile_key,
     ])
 }
 
@@ -564,7 +465,6 @@ mod tests {
         let cfg = ClientConfigFile {
             server: Some("http://127.0.0.1:9380".to_string()),
             api_key: Some("secret-key-value".to_string()),
-            profile_path: Some(tmp.path().join("service-profile.json")),
         };
         save_config_file(&path, &cfg).unwrap();
         assert_eq!(load_config_file(&path).unwrap(), cfg);
@@ -572,7 +472,6 @@ mod tests {
         let overwritten = ClientConfigFile {
             server: Some("https://scheduler.example".to_string()),
             api_key: None,
-            profile_path: None,
         };
         save_config_file(&path, &overwritten).unwrap();
         assert_eq!(load_config_file(&path).unwrap(), overwritten);
@@ -602,25 +501,13 @@ mod tests {
         )
         .unwrap();
 
-        let data_dir = tmp.path().join("data");
-        fs::create_dir(&data_dir).unwrap();
-        let discovered_profile = data_dir.join(SERVICE_PROFILE_FILE);
-        fs::write(
-            &discovered_profile,
-            r#"{"api_key":"profile-key-0001","port":9123}"#,
-        )
-        .unwrap();
-        let data_dir_str = data_dir.to_str().unwrap();
-
         // 1. Command-line overrides beat every other source.
         let overrides = ClientOverrides {
             config_path: Some(config_path.clone()),
             server: Some("  http://cli-host:9000/  ".to_string()),
             api_key: Some("cli-key-0001".to_string()),
-            profile_path: None,
         };
         let env = [
-            ("EUCLI_AGENT_SCHEDULER_DATA_DIR", data_dir_str),
             ("EUCLI_AS_SERVER", "http://env-host:8000"),
             ("EUCLI_AS_KEY", "env-key-0001"),
         ];
@@ -628,12 +515,8 @@ mod tests {
         assert_eq!(resolved.server, "http://cli-host:9000");
         assert_eq!(resolved.api_key.as_deref(), Some("cli-key-0001"));
         assert_eq!(resolved.config_path, config_path);
-        assert_eq!(
-            resolved.profile_path.as_deref(),
-            Some(discovered_profile.as_path())
-        );
 
-        // 2. Environment beats the config file and the service profile.
+        // 2. Environment beats the config file.
         let overrides = ClientOverrides {
             config_path: Some(config_path.clone()),
             ..ClientOverrides::default()
@@ -642,124 +525,100 @@ mod tests {
         assert_eq!(resolved.server, "http://env-host:8000");
         assert_eq!(resolved.api_key.as_deref(), Some("env-key-0001"));
 
-        // `EUCLI_AS_KEY` wins over `EUCLI_AGENT_SCHEDULER_API_KEY`.
-        let env_with_fallback_key = [
-            ("EUCLI_AGENT_SCHEDULER_DATA_DIR", data_dir_str),
-            ("EUCLI_AS_SERVER", "http://env-host:8000"),
-            ("EUCLI_AS_KEY", "env-key-0001"),
-            ("EUCLI_AGENT_SCHEDULER_API_KEY", "scheduler-key-0001"),
-        ];
-        let resolved =
-            resolve_connection_with(&overrides, env_map(&env_with_fallback_key)).unwrap();
-        assert_eq!(resolved.api_key.as_deref(), Some("env-key-0001"));
-
-        // The scheduler fallback key is used when `EUCLI_AS_KEY` is absent.
-        let env_fallback_key = [
-            ("EUCLI_AGENT_SCHEDULER_DATA_DIR", data_dir_str),
-            ("EUCLI_AS_SERVER", "http://env-host:8000"),
-            ("EUCLI_AGENT_SCHEDULER_API_KEY", "scheduler-key-0001"),
-        ];
-        let resolved = resolve_connection_with(&overrides, env_map(&env_fallback_key)).unwrap();
-        assert_eq!(resolved.api_key.as_deref(), Some("scheduler-key-0001"));
-
-        // 3. Config file beats the service profile.
-        let env_data_only = [("EUCLI_AGENT_SCHEDULER_DATA_DIR", data_dir_str)];
-        let resolved = resolve_connection_with(&overrides, env_map(&env_data_only)).unwrap();
+        // 3. The config file is used when neither overrides nor environment apply.
+        let resolved = resolve_connection_with(&overrides, no_env).unwrap();
         assert_eq!(resolved.server, "http://config-host:7000");
         assert_eq!(resolved.api_key.as_deref(), Some("config-key-0001"));
-        assert_eq!(
-            resolved.profile_path.as_deref(),
-            Some(discovered_profile.as_path())
-        );
 
-        // 4. Service profile beats the built-in default when the config is empty.
-        let empty_config_path = tmp.path().join("absent.json");
-        let overrides = ClientOverrides {
-            config_path: Some(empty_config_path.clone()),
-            ..ClientOverrides::default()
-        };
-        let resolved = resolve_connection_with(&overrides, env_map(&env_data_only)).unwrap();
-        assert_eq!(resolved.server, "http://127.0.0.1:9123");
-        assert_eq!(resolved.api_key.as_deref(), Some("profile-key-0001"));
-        assert_eq!(
-            resolved.profile_path.as_deref(),
-            Some(discovered_profile.as_path())
-        );
-
-        // 5. Built-in defaults when nothing is configured anywhere.
-        let resolved = resolve_connection_with(&overrides, no_env).unwrap();
-        assert_eq!(resolved.server, DEFAULT_SERVER);
-        assert_eq!(resolved.api_key, None);
-        assert_eq!(resolved.profile_path, None);
+        // Whitespace-only values never win any level of the chain.
+        let blank_env = [("EUCLI_AS_SERVER", "   "), ("EUCLI_AS_KEY", "   ")];
+        let resolved = resolve_connection_with(&overrides, env_map(&blank_env)).unwrap();
+        assert_eq!(resolved.server, "http://config-host:7000");
+        assert_eq!(resolved.api_key.as_deref(), Some("config-key-0001"));
     }
 
     #[test]
-    fn resolve_connection_reads_port_and_key_from_explicit_profile() {
+    fn resolve_connection_requires_an_explicit_server() {
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.json");
-        let profile_path = tmp.path().join(SERVICE_PROFILE_FILE);
-        fs::write(
-            &profile_path,
-            r#"{"api_key":" explicit-profile-key ","port":9555}"#,
-        )
-        .unwrap();
-
-        let overrides = ClientOverrides {
-            config_path: Some(config_path.clone()),
-            profile_path: Some(profile_path.clone()),
-            ..ClientOverrides::default()
-        };
-        let resolved = resolve_connection_with(&overrides, no_env).unwrap();
-        assert_eq!(resolved.server, "http://127.0.0.1:9555");
-        assert_eq!(resolved.api_key.as_deref(), Some("explicit-profile-key"));
-        assert_eq!(resolved.profile_path, Some(profile_path.clone()));
-
-        // An explicit override wins over an explicit environment profile path.
-        let broken_profile = tmp.path().join("broken-profile.json");
-        fs::write(&broken_profile, "{}").unwrap();
-        let env = [("EUCLI_AS_PROFILE", broken_profile.to_str().unwrap())];
-        let resolved = resolve_connection_with(&overrides, env_map(&env)).unwrap();
-        assert_eq!(resolved.profile_path, Some(profile_path.clone()));
-        assert_eq!(resolved.api_key.as_deref(), Some("explicit-profile-key"));
-
-        // An explicit environment profile path must exist and parse.
         let overrides = ClientOverrides {
             config_path: Some(config_path.clone()),
             ..ClientOverrides::default()
         };
-        let env = [("EUCLI_AS_PROFILE", broken_profile.to_str().unwrap())];
-        assert!(matches!(
-            resolve_connection_with(&overrides, env_map(&env)),
-            Err(CliError::Config(_))
-        ));
-        let missing_profile = tmp.path().join("missing-profile.json");
-        let env = [("EUCLI_AS_PROFILE", missing_profile.to_str().unwrap())];
-        assert!(matches!(
-            resolve_connection_with(&overrides, env_map(&env)),
-            Err(CliError::Config(_))
-        ));
 
-        // A profile path stored in the config file is explicit as well.
-        fs::write(
-            &config_path,
-            serde_json::json!({ "profile_path": missing_profile }).to_string(),
-        )
-        .unwrap();
+        // No override, no environment, no config file: actionable config error.
+        match resolve_connection_with(&overrides, no_env) {
+            Err(CliError::Config(message)) => {
+                assert!(message.contains("missing server URL"));
+                assert!(message.contains("--server"));
+                assert!(message.contains("EUCLI_AS_SERVER"));
+                assert!(message.contains("client set server"));
+            }
+            other => panic!("expected a config error, got {other:?}"),
+        }
+
+        // A blank config-file server is not a server either.
+        fs::write(&config_path, r#"{"server":"   ","api_key":"key-0001"}"#).unwrap();
         assert!(matches!(
             resolve_connection_with(&overrides, no_env),
             Err(CliError::Config(_))
         ));
 
-        // A missing override profile path is rejected instead of being ignored.
+        // Blank env values fall through to the config file.
+        fs::write(&config_path, r#"{"server":"http://config-host:7000"}"#).unwrap();
+        let blank_env = [("EUCLI_AS_SERVER", "  ")];
+        let resolved = resolve_connection_with(&overrides, env_map(&blank_env)).unwrap();
+        assert_eq!(resolved.server, "http://config-host:7000");
+
+        // An invalid value from any source is rejected, not silently ignored.
+        assert!(matches!(
+            resolve_connection_with(
+                &ClientOverrides {
+                    server: Some("127.0.0.1:9380".to_string()),
+                    ..overrides.clone()
+                },
+                no_env,
+            ),
+            Err(CliError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_connection_allows_missing_api_key_for_ping() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.json");
+        fs::write(&config_path, r#"{"server":"http://127.0.0.1:9380"}"#).unwrap();
         let overrides = ClientOverrides {
             config_path: Some(config_path),
-            profile_path: Some(missing_profile),
             ..ClientOverrides::default()
         };
-        assert!(matches!(
-            resolve_connection_with(&overrides, no_env),
-            Err(CliError::Config(_))
-        ));
+
+        let resolved = resolve_connection_with(&overrides, no_env).unwrap();
+        assert_eq!(resolved.server, "http://127.0.0.1:9380");
+        assert_eq!(resolved.api_key, None);
+
+        match resolved.require_api_key() {
+            Err(CliError::Config(message)) => {
+                assert!(message.contains("missing API key"));
+                assert!(message.contains("--key"));
+                assert!(message.contains("EUCLI_AS_KEY"));
+                assert!(message.contains("client set key"));
+            }
+            other => panic!("expected a config error, got {other:?}"),
+        }
+
+        // Whitespace-only keys count as absent; a real key is returned untouched.
+        let blank = ResolvedConnection {
+            api_key: Some("   ".to_string()),
+            ..resolved.clone()
+        };
+        assert!(matches!(blank.require_api_key(), Err(CliError::Config(_))));
+
+        let with_key = ResolvedConnection {
+            api_key: Some("abc123".to_string()),
+            ..resolved
+        };
+        assert_eq!(with_key.require_api_key().unwrap(), "abc123");
     }
 
     #[test]
@@ -780,13 +639,11 @@ mod tests {
         let cfg = ClientConfigFile {
             server: Some(" http://127.0.0.1:9380 ".to_string()),
             api_key: Some("super-secret-key".to_string()),
-            profile_path: None,
         };
         let view = build_config_view(PathBuf::from("config.json"), &cfg);
         assert_eq!(view.server.as_deref(), Some("http://127.0.0.1:9380"));
         assert!(view.has_api_key);
         assert_eq!(view.api_key_preview.as_deref(), Some("supe...-key"));
-        assert_eq!(view.profile_path, None);
 
         let view = build_config_view(PathBuf::from("config.json"), &ClientConfigFile::default());
         assert!(!view.has_api_key);
@@ -794,7 +651,6 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert!(json.get("server").is_none());
         assert!(json.get("api_key_preview").is_none());
-        assert!(json.get("profile_path").is_none());
     }
 
     #[test]
@@ -849,37 +705,5 @@ mod tests {
             default_config_path_with(no_env),
             PathBuf::from(FALLBACK_CONFIG_FILE)
         );
-    }
-
-    #[test]
-    fn require_api_key_errors_clearly_when_absent() {
-        let base = ResolvedConnection {
-            server: DEFAULT_SERVER.to_string(),
-            api_key: None,
-            config_path: PathBuf::from("config.json"),
-            profile_path: None,
-        };
-
-        match base.require_api_key() {
-            Err(CliError::Config(message)) => {
-                assert!(message.contains("missing API key"));
-                assert!(message.contains("EUCLI_AS_KEY"));
-                assert!(message.contains("client set key"));
-                assert!(message.contains("service-profile.json"));
-            }
-            other => panic!("expected a config error, got {other:?}"),
-        }
-
-        let blank = ResolvedConnection {
-            api_key: Some("   ".to_string()),
-            ..base.clone()
-        };
-        assert!(matches!(blank.require_api_key(), Err(CliError::Config(_))));
-
-        let with_key = ResolvedConnection {
-            api_key: Some("abc123".to_string()),
-            ..base
-        };
-        assert_eq!(with_key.require_api_key().unwrap(), "abc123");
     }
 }

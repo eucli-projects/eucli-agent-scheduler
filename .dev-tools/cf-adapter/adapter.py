@@ -340,11 +340,14 @@ def run_cli_json(cli: Path, args: list[str], cwd: Path) -> dict:
     return payload
 
 
-def smoke_cli(build_dir: Path, data_root: Path, profile_path: Path, suffix: str) -> None:
+def smoke_cli(
+    build_dir: Path, data_root: Path, port: int, api_key: str, suffix: str
+) -> None:
     """Smoke the running instance through the real `eucli-as` binary.
 
-    A run-scoped client config keeps the smoke away from the user's own
-    configuration; it is removed afterwards to leave the data root clean.
+    `eucli-as` is configured purely explicitly (`--server` / `--key`); a
+    run-scoped client config keeps the smoke away from the user's own
+    configuration and is removed afterwards to leave the data root clean.
     """
     cli = cli_bin_path(build_dir)
     if not cli.is_file():
@@ -352,13 +355,18 @@ def smoke_cli(build_dir: Path, data_root: Path, profile_path: Path, suffix: str)
 
     smoke_config = data_root / CLI_SMOKE_CONFIG
     smoke_config.write_text("{}\n", encoding="utf-8")
-    base_args = ["--config", str(smoke_config), "--profile", str(profile_path)]
+    base_args = [
+        "--config",
+        str(smoke_config),
+        "--server",
+        f"http://127.0.0.1:{port}",
+    ]
     try:
         health = run_cli_json(cli, [*base_args, "ping"], data_root)
         if health.get("status") != "ok" or health.get("instance_suffix") != suffix:
             fail(f"eucli-as ping 响应不符合预期: {health}")
 
-        listing = run_cli_json(cli, [*base_args, "agents"], data_root)
+        listing = run_cli_json(cli, [*base_args, "--key", api_key, "agents"], data_root)
         agents = listing.get("agents")
         if not isinstance(agents, list) or not any(
             isinstance(agent, dict) and agent.get("id") == "mock-acp" for agent in agents
@@ -416,8 +424,8 @@ def cmd_test() -> None:
     ):
         fail(f"/v1/agents 响应未包含 mock-acp: {auth_body}")
 
-    # 3. 运行中正式实例 eucli-as CLI 冒烟（运行区临时配置，不污染用户主目录）
-    smoke_cli(build_dir, data_root, profile_path, suffix)
+    # 3. 运行中正式实例 eucli-as CLI 冒烟（运行区临时配置，显式 server/key）
+    smoke_cli(build_dir, data_root, port, api_key, suffix)
 
     # 4. 全套单元测试、驱动/状态机/HTTP/E2E 集成测试（隔离 target 到运行区）
     env = cargo_env(deps_store, build_dir / "cargo-target")
