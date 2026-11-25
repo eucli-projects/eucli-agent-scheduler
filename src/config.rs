@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -13,12 +13,26 @@ pub struct ServerConfig {
     pub agents_file: Option<PathBuf>,
 }
 
+/// Default data directory anchored next to the running executable.
+pub fn default_data_dir() -> PathBuf {
+    default_data_dir_for_exe(std::env::current_exe().ok().as_deref())
+}
+
+/// Resolves `<exe_dir>/data`, falling back to a relative `data` directory when
+/// no usable executable directory is available.
+pub fn default_data_dir_for_exe(exe_path: Option<&Path>) -> PathBuf {
+    exe_path
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("data"), |dir| dir.join("data"))
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
             port: 9380,
-            data_dir: PathBuf::from(".eucli-agent-scheduler-data"),
+            data_dir: default_data_dir(),
             instance_suffix: None,
             api_key: None,
             max_concurrent_sessions: 16,
@@ -97,6 +111,16 @@ pub fn load_config_from_env<F>(get_env: F) -> Result<ServerConfig, String>
 where
     F: Fn(&str) -> Option<String>,
 {
+    load_config_from_env_with_exe(get_env, std::env::current_exe().ok().as_deref())
+}
+
+pub fn load_config_from_env_with_exe<F>(
+    get_env: F,
+    exe_path: Option<&Path>,
+) -> Result<ServerConfig, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let host = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_HOST"])
         .map(|v| v.trim().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
@@ -119,7 +143,7 @@ where
         &["EUCLI_AGENT_SCHEDULER_DATA_DIR", "EUCLI_CF_DATA_ROOT"],
     )
     .map(|v| PathBuf::from(v.trim()))
-    .unwrap_or_else(|| PathBuf::from(".eucli-agent-scheduler-data"));
+    .unwrap_or_else(|| default_data_dir_for_exe(exe_path));
 
     let raw_suffix = get_env("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX")
         .or_else(|| get_env("EUCLI_CF_INSTANCE_SUFFIX"));
@@ -178,7 +202,42 @@ mod tests {
     #[test]
     fn loads_defaults_when_env_is_empty() {
         let cfg = load_config_from_env(|_| None).unwrap();
+        assert_eq!(cfg.data_dir, default_data_dir());
         assert_eq!(cfg, ServerConfig::default());
+    }
+
+    #[test]
+    fn default_data_dir_anchors_to_executable_directory() {
+        let exe = Path::new("/opt/eucli/eucli-agent-scheduler");
+        assert_eq!(
+            default_data_dir_for_exe(Some(exe)),
+            PathBuf::from("/opt/eucli/data")
+        );
+        assert_eq!(default_data_dir_for_exe(None), PathBuf::from("data"));
+        assert_eq!(
+            default_data_dir_for_exe(Some(Path::new("eucli-agent-scheduler"))),
+            PathBuf::from("data")
+        );
+
+        let cfg = load_config_from_env_with_exe(|_| None, Some(exe)).unwrap();
+        assert_eq!(cfg.data_dir, default_data_dir_for_exe(Some(exe)));
+
+        let scheduler_override =
+            HashMap::from([("EUCLI_AGENT_SCHEDULER_DATA_DIR", "/custom/data")]);
+        let cfg = load_config_from_env_with_exe(
+            |k| scheduler_override.get(k).map(|s| s.to_string()),
+            Some(exe),
+        )
+        .unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
+
+        let cf_root_override = HashMap::from([("EUCLI_CF_DATA_ROOT", "/tmp/eucli-data")]);
+        let cfg = load_config_from_env_with_exe(
+            |k| cf_root_override.get(k).map(|s| s.to_string()),
+            Some(exe),
+        )
+        .unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/eucli-data"));
     }
 
     #[test]
