@@ -2,15 +2,29 @@
 name = "eucli-agent-scheduler"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
+default-run = "eucli-agent-scheduler"
 license = "MIT"
 description = "Lightweight ACP-based agent scheduling server."
 
 [dependencies]
+agent-client-protocol = { version = "5.6", features = ["process", "stdio"] }
 axum = "0.8"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+futures-util = "0.3"
+getrandom = "0.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
