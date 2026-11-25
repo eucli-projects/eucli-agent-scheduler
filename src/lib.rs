@@ -3,6 +3,7 @@ pub mod acp_map;
 pub mod agents;
 pub mod api;
 pub mod auth;
+pub mod cli;
 pub mod config;
 pub mod driver;
 pub mod event;
