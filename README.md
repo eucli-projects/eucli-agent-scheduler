@@ -8,19 +8,9 @@
 - **MIT 开源**：结构克制清晰，零外部运行服务依赖，单二进制部署。
 - **SQLite WAL 持久化**：会话状态与事件流（严格递增 `seq`）写入 `<data_dir>/scheduler.db`，支持断线重放（`?after_seq=` / `Last-Event-ID`）。
 - **默认开启 Bearer 鉴权**：除 `GET /health` 外所有 `/v1/*` 接口强制校验 Bearer Token。
-- **多实例隔离**：支持通过环境变量注入监听地址、端口、数据目录与实例后缀，符合 `eucli-cf`（`contract = 3`）规范。
+- **多实例隔离**：支持通过环境变量注入监听地址、端口、数据目录与实例后缀。
 
 ## 快速构建与运行
-
-```bash
-# 使用 eucli-cf 隔离构建（推荐，不污染工作树 target/）
-eucli-cf exec -- cargo build --locked --bin eucli-agent-scheduler
-
-# 直接运行（如需同时启动内置测试用 mock_acp_agent，可一并构建）
-eucli-cf exec -- cargo run --locked --bin eucli-agent-scheduler
-```
-
-若在独立环境使用标准 Cargo 构建运行：
 
 ```bash
 cargo build --locked --release --bin eucli-agent-scheduler
@@ -101,9 +91,6 @@ command = ["my-agent-acp", "--stdio"]
 # 独立单二进制，不依赖运行中的服务端
 cargo build --locked --release --bin eucli-as
 ./target/release/eucli-as --help
-
-# 在 eucli-cf 开发空间内隔离构建（产物写入运行区，不污染工作树）
-eucli-cf exec -- cargo build --locked --bin eucli-as
 ```
 
 ### 连接与鉴权优先级（纯显式配置）
@@ -175,11 +162,7 @@ eucli-as session stop "$SID" --purge
 - `watch` 每条事件输出一行紧凑 JSON（NDJSON）。
 - 退出码：`0` 成功；`1` 参数、配置、传输或服务端错误；`2` `prompt --wait` / `watch` 的回合失败、会话异常终止或等待超时。
 
-## `eucli-cf` 开发与验证
+## 开发与验证
 
-在 `eucli-cf` 开发空间内按标准工作流使用（构建与测试产物隔离至运行区，不污染工作树）：
-
-- `eucli-cf exec -- cargo clippy --all-targets --locked -- -D warnings`：静态检查
-- `eucli-cf exec -- cargo test --locked`：运行单元测试与集成 / E2E 测试
-- `eucli-cf instance start` / `eucli-cf instance stop`：启停隔离调试实例（自动生成含 `mock-acp` 的临时 `agents.toml`）
-- `eucli-cf verify`：执行正式构建（含 `eucli-agent-scheduler`、`eucli-as` 与 `mock_acp_agent`）、运行中实例 `/health`、`/v1/agents` 鉴权以及 `eucli-as`（`ping` / `agents`）CLI 冒烟检查，并运行全套 `cargo test --locked`
+- `cargo clippy --all-targets --locked -- -D warnings`：静态检查
+- `cargo test --locked`：运行单元测试与集成 / E2E 测试
