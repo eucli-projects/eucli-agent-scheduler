@@ -7,8 +7,8 @@
 //!    chain: command-line overrides > environment > config file.
 //!
 //! `eucli-as` stays fully decoupled from the server: it never scans for or reads
-//! server-generated files. The connection is always explicit, mirroring the
-//! `eucli-cf` client model where only `server` and `key` exist.
+//! server-generated files. The connection is always explicit, with only
+//! `server` and `key` configured on the client side.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};

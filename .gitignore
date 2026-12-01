@@ -2,5 +2,6 @@
 **/*.rs.bk
 *.log
 *.pid
+launch/launch.local.json
 .DS_Store
 Thumbs.db

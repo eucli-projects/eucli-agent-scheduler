@@ -8,7 +8,7 @@
 - **MIT 开源**：结构克制清晰，零外部运行服务依赖，单二进制部署。
 - **SQLite WAL 持久化**：会话状态与事件流（严格递增 `seq`）写入 `<data_dir>/scheduler.db`，支持断线重放（`?after_seq=` / `Last-Event-ID`）。
 - **默认开启 Bearer 鉴权**：除 `GET /health` 外所有 `/v1/*` 接口强制校验 Bearer Token。
-- **多实例隔离**：支持通过环境变量注入监听地址、端口、数据目录与实例后缀。
+- **多实例隔离**：支持通过程序本体旁边的启动配置 `launch.local.json`（参见 `launch/README.md`）或环境变量设置监听端口、数据目录与实例后缀。
 
 ## 快速构建与运行
 
@@ -17,21 +17,23 @@ cargo build --locked --release --bin eucli-agent-scheduler
 ./target/release/eucli-agent-scheduler
 ```
 
-服务启动后默认监听 `127.0.0.1:9380`，数据目录默认为 `<可执行文件所在目录>/data`。
+服务启动后默认监听 `127.0.0.1:9380`，数据目录默认为 `<可执行文件所在目录>/data`（`package/` 形态取上一级的 `data`）。若程序本体旁边存在 `launch.local.json`，则按其中的 `instance`、`dataDir`、`port` 启动。
 
 ## 环境变量配置
 
-| 环境变量 | 回退变量 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `EUCLI_AGENT_SCHEDULER_HOST` | — | `127.0.0.1` | HTTP 监听主机地址 |
-| `EUCLI_AGENT_SCHEDULER_PORT` | `EUCLI_CF_PORT_BASE` | `9380` | HTTP 监听端口（`1..=65535`） |
-| `EUCLI_AGENT_SCHEDULER_DATA_DIR` | `EUCLI_CF_DATA_ROOT` | `<可执行文件所在目录>/data` | 数据目录（存放 `scheduler.db`、`service-profile.json` 等） |
-| `EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX` | `EUCLI_CF_INSTANCE_SUFFIX` | 无 | 实例身份后缀（须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，非法值拒绝启动） |
-| `EUCLI_AGENT_SCHEDULER_API_KEY` | — | 自动生成 | 显式覆盖 Bearer API Key（留空则自动生成或复用） |
-| `EUCLI_AGENT_SCHEDULER_MAX_SESSIONS` | — | `16` | 最大并发活跃会话数（正整数 `>= 1`） |
-| `EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS` | — | `1800` | 默认空闲会话回收 TTL（秒，正整数 `>= 1`） |
-| `EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS` | — | `300` | 默认权限请求等待超时（秒，正整数 `>= 1`） |
-| `EUCLI_AGENT_SCHEDULER_AGENTS_FILE` | — | 无 | 额外的 `agents.toml` 覆盖文件路径 |
+优先级：`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json` > 默认值。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `EUCLI_AGENT_SCHEDULER_HOST` | `127.0.0.1` | HTTP 监听主机地址 |
+| `EUCLI_AGENT_SCHEDULER_PORT` | `9380` | HTTP 监听端口（`1..=65535`） |
+| `EUCLI_AGENT_SCHEDULER_DATA_DIR` | `<可执行文件所在目录>/data` | 数据目录（存放 `scheduler.db`、`service-profile.json` 等） |
+| `EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX` | 无 | 实例身份后缀（须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，非法值拒绝启动） |
+| `EUCLI_AGENT_SCHEDULER_API_KEY` | 自动生成 | 显式覆盖 Bearer API Key（留空则自动生成或复用） |
+| `EUCLI_AGENT_SCHEDULER_MAX_SESSIONS` | `16` | 最大并发活跃会话数（正整数 `>= 1`） |
+| `EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS` | `1800` | 默认空闲会话回收 TTL（秒，正整数 `>= 1`） |
+| `EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS` | `300` | 默认权限请求等待超时（秒，正整数 `>= 1`） |
+| `EUCLI_AGENT_SCHEDULER_AGENTS_FILE` | 无 | 额外的 `agents.toml` 覆盖文件路径 |
 
 ## 鉴权机制
 
@@ -83,7 +85,7 @@ command = ["my-agent-acp", "--stdio"]
 
 `eucli-as` 是与服务端同仓库构建的轻量命令行客户端：每条命令向 stdout 输出**恰好一个 JSON 文档**（`watch` 例外，按行输出紧凑 NDJSON），诊断与错误统一封装，适合脚本与 AI 直接调用。
 
-`eucli-as` 与服务端本体完全解耦，采用**纯显式配置**（与 `eucli-cf` 客户端一致）：不扫描、不读取任何服务端文件，只需设置 `server` 与 `key`。
+`eucli-as` 与服务端本体完全解耦，采用**纯显式配置**：不扫描、不读取任何服务端文件，只需设置 `server` 与 `key`。
 
 ### 编译
 

@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod driver;
 pub mod event;
+pub mod launch_config;
 pub mod manager;
 pub mod session;
 pub mod store;

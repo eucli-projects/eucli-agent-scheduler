@@ -18,13 +18,25 @@ pub fn default_data_dir() -> PathBuf {
     default_data_dir_for_exe(std::env::current_exe().ok().as_deref())
 }
 
-/// Resolves `<exe_dir>/data`, falling back to a relative `data` directory when
-/// no usable executable directory is available.
+/// Resolves `<instance_root>/data` anchored next to the running executable.
+/// In `package/` layout, the instance root is the parent of `package/`; otherwise
+/// it is the executable's own directory. Falls back to relative `data` when no
+/// usable executable directory is available.
 pub fn default_data_dir_for_exe(exe_path: Option<&Path>) -> PathBuf {
-    exe_path
+    let Some(dir) = exe_path
         .and_then(Path::parent)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("data"), |dir| dir.join("data"))
+    else {
+        return PathBuf::from("data");
+    };
+    let root = if dir.file_name().and_then(|name| name.to_str()) == Some("package") {
+        dir.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(dir)
+    } else {
+        dir
+    };
+    root.join("data")
 }
 
 impl Default for ServerConfig {
@@ -121,35 +133,34 @@ pub fn load_config_from_env_with_exe<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let launch = crate::launch_config::LaunchConfig::load_for_exe(exe_path)?;
+
     let host = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_HOST"])
         .map(|v| v.trim().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
-    let port_raw = non_empty_env(
-        &get_env,
-        &["EUCLI_AGENT_SCHEDULER_PORT", "EUCLI_CF_PORT_BASE"],
-    )
-    .unwrap_or_else(|| "9380".to_string());
-    let port: u16 = port_raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid port '{port_raw}'"))?;
-    if port == 0 {
-        return Err("port must be between 1 and 65535".to_string());
-    }
+    let port: u16 = match non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_PORT"]) {
+        Some(port_raw) => {
+            let parsed: u16 = port_raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid port '{port_raw}'"))?;
+            if parsed == 0 {
+                return Err("port must be between 1 and 65535".to_string());
+            }
+            parsed
+        }
+        None => launch.port.unwrap_or(9380),
+    };
 
-    let data_dir = non_empty_env(
-        &get_env,
-        &["EUCLI_AGENT_SCHEDULER_DATA_DIR", "EUCLI_CF_DATA_ROOT"],
-    )
-    .map(|v| PathBuf::from(v.trim()))
-    .unwrap_or_else(|| default_data_dir_for_exe(exe_path));
+    let data_dir = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_DATA_DIR"])
+        .map(|v| PathBuf::from(v.trim()))
+        .or(launch.data_dir)
+        .unwrap_or_else(|| default_data_dir_for_exe(exe_path));
 
-    let raw_suffix = get_env("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX")
-        .or_else(|| get_env("EUCLI_CF_INSTANCE_SUFFIX"));
-    let instance_suffix = match raw_suffix {
+    let instance_suffix = match get_env("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX") {
         Some(v) => Some(validate_instance_suffix(&v)?),
-        None => None,
+        None => launch.instance,
     };
 
     let api_key = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_API_KEY"])
@@ -185,6 +196,8 @@ where
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn rejects_invalid_instance_suffix_without_fallback() {
@@ -201,9 +214,13 @@ mod tests {
 
     #[test]
     fn loads_defaults_when_env_is_empty() {
-        let cfg = load_config_from_env(|_| None).unwrap();
-        assert_eq!(cfg.data_dir, default_data_dir());
-        assert_eq!(cfg, ServerConfig::default());
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("eucli-agent-scheduler");
+        let cfg = load_config_from_env_with_exe(|_| None, Some(&exe)).unwrap();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 9380);
+        assert_eq!(cfg.data_dir, dir.path().join("data"));
+        assert_eq!(cfg.instance_suffix, None);
     }
 
     #[test]
@@ -211,6 +228,11 @@ mod tests {
         let exe = Path::new("/opt/eucli/eucli-agent-scheduler");
         assert_eq!(
             default_data_dir_for_exe(Some(exe)),
+            PathBuf::from("/opt/eucli/data")
+        );
+        let packaged_exe = Path::new("/opt/eucli/package/eucli-agent-scheduler");
+        assert_eq!(
+            default_data_dir_for_exe(Some(packaged_exe)),
             PathBuf::from("/opt/eucli/data")
         );
         assert_eq!(default_data_dir_for_exe(None), PathBuf::from("data"));
@@ -230,34 +252,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
-
-        let cf_root_override = HashMap::from([("EUCLI_CF_DATA_ROOT", "/tmp/eucli-data")]);
-        let cfg = load_config_from_env_with_exe(
-            |k| cf_root_override.get(k).map(|s| s.to_string()),
-            Some(exe),
-        )
-        .unwrap();
-        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/eucli-data"));
     }
 
     #[test]
-    fn loads_eucli_cf_injected_env_and_scheduler_overrides() {
+    fn loads_launch_config_adjacent_to_executable() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("isolated-data");
+        let exe = dir.path().join("eucli-agent-scheduler");
+        let launch_json = serde_json::json!({
+            "instance": "001-smoke",
+            "dataDir": data_dir.to_string_lossy(),
+            "port": 20401
+        })
+        .to_string();
+        fs::write(dir.path().join("launch.local.json"), launch_json).unwrap();
+
+        let cfg = load_config_from_env_with_exe(|_| None, Some(&exe)).unwrap();
+        assert_eq!(cfg.port, 20401);
+        assert_eq!(cfg.data_dir, data_dir);
+        assert_eq!(cfg.instance_suffix.as_deref(), Some("001-smoke"));
+    }
+
+    #[test]
+    fn scheduler_env_overrides_launch_config() {
+        let dir = tempdir().unwrap();
+        let launch_data_dir = dir.path().join("from-launch");
+        let exe = dir.path().join("eucli-agent-scheduler");
+        let launch_json = serde_json::json!({
+            "instance": "from-launch",
+            "dataDir": launch_data_dir.to_string_lossy(),
+            "port": 20401
+        })
+        .to_string();
+        fs::write(dir.path().join("launch.local.json"), launch_json).unwrap();
+
         let env = HashMap::from([
             ("EUCLI_AGENT_SCHEDULER_HOST", "0.0.0.0"),
-            ("EUCLI_CF_PORT_BASE", "19401"),
-            ("EUCLI_CF_DATA_ROOT", "/tmp/eucli-data"),
-            ("EUCLI_CF_INSTANCE_SUFFIX", "001-smoke"),
+            ("EUCLI_AGENT_SCHEDULER_PORT", "9999"),
+            ("EUCLI_AGENT_SCHEDULER_DATA_DIR", "/custom/data"),
+            ("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX", "direct"),
             ("EUCLI_AGENT_SCHEDULER_API_KEY", "secret-key"),
             ("EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", "32"),
             ("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "600"),
             ("EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS", "120"),
             ("EUCLI_AGENT_SCHEDULER_AGENTS_FILE", "/etc/eucli/agents.toml"),
         ]);
-        let cfg = load_config_from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
+        let cfg = load_config_from_env_with_exe(
+            |k| env.get(k).map(|s| s.to_string()),
+            Some(&exe),
+        )
+        .unwrap();
         assert_eq!(cfg.host, "0.0.0.0");
-        assert_eq!(cfg.port, 19401);
-        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/eucli-data"));
-        assert_eq!(cfg.instance_suffix.as_deref(), Some("001-smoke"));
+        assert_eq!(cfg.port, 9999);
+        assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
+        assert_eq!(cfg.instance_suffix.as_deref(), Some("direct"));
         assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));
         assert_eq!(cfg.max_concurrent_sessions, 32);
         assert_eq!(cfg.default_idle_ttl_secs, 600);
@@ -269,33 +317,35 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_port_and_data_dir_override_cf_vars() {
-        let env = HashMap::from([
-            ("EUCLI_AGENT_SCHEDULER_PORT", "9999"),
-            ("EUCLI_CF_PORT_BASE", "19401"),
-            ("EUCLI_AGENT_SCHEDULER_DATA_DIR", "/custom/data"),
-            ("EUCLI_CF_DATA_ROOT", "/tmp/eucli-data"),
-            ("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX", "direct"),
-            ("EUCLI_CF_INSTANCE_SUFFIX", "cf-fallback"),
-        ]);
-        let cfg = load_config_from_env(|k| env.get(k).map(|s| s.to_string())).unwrap();
-        assert_eq!(cfg.port, 9999);
-        assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
-        assert_eq!(cfg.instance_suffix.as_deref(), Some("direct"));
-    }
-
-    #[test]
     fn fails_config_load_on_invalid_suffix_or_numeric_fields() {
-        let bad_suffix = HashMap::from([("EUCLI_CF_INSTANCE_SUFFIX", "../bad")]);
-        assert!(load_config_from_env(|k| bad_suffix.get(k).map(|s| s.to_string())).is_err());
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("eucli-agent-scheduler");
+
+        let bad_suffix = HashMap::from([("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX", "../bad")]);
+        assert!(
+            load_config_from_env_with_exe(|k| bad_suffix.get(k).map(|s| s.to_string()), Some(&exe))
+                .is_err()
+        );
 
         let zero_port = HashMap::from([("EUCLI_AGENT_SCHEDULER_PORT", "0")]);
-        assert!(load_config_from_env(|k| zero_port.get(k).map(|s| s.to_string())).is_err());
+        assert!(
+            load_config_from_env_with_exe(|k| zero_port.get(k).map(|s| s.to_string()), Some(&exe))
+                .is_err()
+        );
 
         let zero_sessions = HashMap::from([("EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", "0")]);
-        assert!(load_config_from_env(|k| zero_sessions.get(k).map(|s| s.to_string())).is_err());
+        assert!(
+            load_config_from_env_with_exe(
+                |k| zero_sessions.get(k).map(|s| s.to_string()),
+                Some(&exe)
+            )
+            .is_err()
+        );
 
         let bad_ttl = HashMap::from([("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "abc")]);
-        assert!(load_config_from_env(|k| bad_ttl.get(k).map(|s| s.to_string())).is_err());
+        assert!(
+            load_config_from_env_with_exe(|k| bad_ttl.get(k).map(|s| s.to_string()), Some(&exe))
+                .is_err()
+        );
     }
 }
