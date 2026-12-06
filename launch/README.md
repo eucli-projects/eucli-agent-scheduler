@@ -1,3 +1,5 @@
+> 归属：[仓库总入口](../README.md)
+
 # launch：启动配置
 
 让同一个服务端在一台机器上同时跑多份、互不干扰。
@@ -23,3 +25,5 @@
 - 优先级：`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json` > 默认值。
 - 开发编译（debug）时构建脚本会把 `launch/launch.local.json` 同步到开发产物目录旁边；本地没有这份文件时，会清掉产物目录里残留的旧副本。
 - 正式发版编译（release）绝不会复制或包含这份文件。
+
+<!-- edm-dep: launch/launch.example.json @ a9dd9f2776a9 -->
