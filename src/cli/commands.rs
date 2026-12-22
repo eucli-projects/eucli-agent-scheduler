@@ -351,11 +351,7 @@ fn render_parse_error(err: &clap::Error, out: &mut impl Write) -> ExitCode {
     }
 }
 
-async fn run(
-    command: Commands,
-    global: &GlobalArgs,
-    out: &mut impl Write,
-) -> Result<u8, CliError> {
+async fn run(command: Commands, global: &GlobalArgs, out: &mut impl Write) -> Result<u8, CliError> {
     match command {
         Commands::Client { command } => run_client(global, command, out),
         Commands::Ping => run_ping(global, out).await,
@@ -547,10 +543,9 @@ async fn wait_for_turn(
         while let Some(item) = events.next().await {
             let event = item?;
             match &event.body {
-                EventBody::TurnFinished {
-                    stop_reason,
-                    usage,
-                } if event.turn == Some(target_turn) => {
+                EventBody::TurnFinished { stop_reason, usage }
+                    if event.turn == Some(target_turn) =>
+                {
                     let session = client.get_session(session_id).await.ok();
                     write_json(
                         out,
@@ -659,7 +654,9 @@ async fn run_watch(
     out: &mut impl Write,
 ) -> Result<u8, CliError> {
     let client = global.authenticated_client()?;
-    let response = client.open_event_stream(&args.session_id, args.after_seq).await?;
+    let response = client
+        .open_event_stream(&args.session_id, args.after_seq)
+        .await?;
     let events = Box::pin(sse::sse_event_stream(Box::pin(response.bytes_stream())));
     let watch = write_watch_events(events, args.until_idle, out);
 
@@ -764,9 +761,10 @@ mod tests {
         ]);
         match cli.command {
             Commands::Client {
-                command: ClientCommand::Set {
-                    target: ClientTarget::Server { url },
-                },
+                command:
+                    ClientCommand::Set {
+                        target: ClientTarget::Server { url },
+                    },
             } => assert_eq!(url, "https://scheduler.example"),
             other => panic!("unexpected command: {other:?}"),
         }
@@ -932,7 +930,9 @@ mod tests {
         }
 
         // `approve` / `deny`.
-        let cli = parse(&["eucli-as", "approve", "sess-1", "req-1", "--option", "allow"]);
+        let cli = parse(&[
+            "eucli-as", "approve", "sess-1", "req-1", "--option", "allow",
+        ]);
         match cli.command {
             Commands::Approve(args) => {
                 assert_eq!(args.session_id, "sess-1");
@@ -963,7 +963,14 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         let cli = parse(&[
-            "eucli-as", "events", "sess-1", "--after-seq", "7", "--limit", "5", "--raw",
+            "eucli-as",
+            "events",
+            "sess-1",
+            "--after-seq",
+            "7",
+            "--limit",
+            "5",
+            "--raw",
         ]);
         match cli.command {
             Commands::Events(args) => {
@@ -1007,27 +1014,15 @@ mod tests {
         // Unknown flag values are rejected by the value parsers.
         assert!(
             Cli::try_parse_from([
-                "eucli-as",
-                "session",
-                "new",
-                "--agent",
-                "a",
-                "--cwd",
-                ".",
-                "--policy",
-                "bogus",
+                "eucli-as", "session", "new", "--agent", "a", "--cwd", ".", "--policy", "bogus",
             ])
             .is_err()
         );
-        assert!(
-            Cli::try_parse_from(["eucli-as", "session", "list", "--state", "bogus"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["eucli-as", "session", "list", "--state", "bogus"]).is_err());
 
         // The service-profile coupling is gone from the grammar: `--profile`
         // and `client set profile` are no longer accepted.
-        assert!(
-            Cli::try_parse_from(["eucli-as", "--profile", "profile.json", "ping"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["eucli-as", "--profile", "profile.json", "ping"]).is_err());
         assert!(
             Cli::try_parse_from(["eucli-as", "client", "set", "profile", "profile.json"]).is_err()
         );
@@ -1065,14 +1060,7 @@ mod tests {
         let mut out = Vec::new();
         let code = execute(
             [
-                "eucli-as",
-                "session",
-                "new",
-                "--agent",
-                "mock-acp",
-                "--cwd",
-                ".",
-                "--env",
+                "eucli-as", "session", "new", "--agent", "mock-acp", "--cwd", ".", "--env",
                 "BROKEN",
             ],
             &mut out,
@@ -1152,13 +1140,7 @@ mod tests {
         // Blank keys and invalid URLs are rejected without touching the file.
         for args in [
             vec![
-                "eucli-as",
-                "--config",
-                config_arg,
-                "client",
-                "set",
-                "key",
-                "   ",
+                "eucli-as", "--config", config_arg, "client", "set", "key", "   ",
             ],
             vec![
                 "eucli-as",
@@ -1239,10 +1221,7 @@ mod tests {
         assert_eq!(error["status"], "failed");
         assert_eq!(error["code"], "invalid_argument");
         assert!(
-            error["reason"]
-                .as_str()
-                .unwrap()
-                .contains("--not-a-flag"),
+            error["reason"].as_str().unwrap().contains("--not-a-flag"),
             "unexpected reason: {error}"
         );
 
@@ -1319,7 +1298,11 @@ mod tests {
         // every event up to it as one compact JSON object per line.
         let mut out = Vec::new();
         let code = write_watch_events(
-            stream::iter(vec![Ok(delta.clone()), Ok(finished.clone()), Ok(failed.clone())]),
+            stream::iter(vec![
+                Ok(delta.clone()),
+                Ok(finished.clone()),
+                Ok(failed.clone()),
+            ]),
             true,
             &mut out,
         )
@@ -1372,7 +1355,9 @@ mod tests {
         // Stream errors are reported through the unified error path.
         let mut out = Vec::new();
         let err = write_watch_events(
-            stream::iter(vec![Err::<Event, _>(CliError::Stream("bad frame".to_string()))]),
+            stream::iter(vec![Err::<Event, _>(CliError::Stream(
+                "bad frame".to_string(),
+            ))]),
             true,
             &mut out,
         )

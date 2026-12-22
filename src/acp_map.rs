@@ -46,14 +46,15 @@ pub fn map_update(update: &Value) -> Vec<EventBody> {
             match str_at(update, "status") {
                 Some(status @ ("completed" | "failed")) => {
                     // An adapter that sends the input only with the result: keep it before the result.
-                    let updated =
-                        (input.is_some() || !locations.is_empty()).then(|| EventBody::ToolUpdated {
+                    let updated = (input.is_some() || !locations.is_empty()).then(|| {
+                        EventBody::ToolUpdated {
                             id: id(),
                             title: None,
                             kind: str_at(update, "kind").map(str::to_string),
                             input,
                             locations,
-                        });
+                        }
+                    });
                     let finished = EventBody::ToolFinished {
                         id: id(),
                         status: status.to_string(),
@@ -64,10 +65,7 @@ pub fn map_update(update: &Value) -> Vec<EventBody> {
                 }
                 _ => {
                     let kind = str_at(update, "kind").map(str::to_string);
-                    if input.is_none()
-                        && locations.is_empty()
-                        && title.is_none()
-                        && kind.is_none()
+                    if input.is_none() && locations.is_empty() && title.is_none() && kind.is_none()
                     {
                         Vec::new()
                     } else {
@@ -355,7 +353,9 @@ pub fn config_options(result: &Value) -> Vec<ConfigOption> {
                 id: "mode".into(),
                 name: "Mode".into(),
                 category: Some("mode".into()),
-                current: str_at(modes, "currentModeId").unwrap_or_default().to_string(),
+                current: str_at(modes, "currentModeId")
+                    .unwrap_or_default()
+                    .to_string(),
                 values,
                 legacy_mode: true,
             });
@@ -403,7 +403,9 @@ fn config_option(value: &Value) -> Option<ConfigOption> {
                     None => values.extend(str_at(entry, "value").map(str::to_string)),
                 }
             }
-            let current = str_at(value, "currentValue").unwrap_or_default().to_string();
+            let current = str_at(value, "currentValue")
+                .unwrap_or_default()
+                .to_string();
             Some(ConfigOption {
                 id,
                 name,
@@ -437,15 +439,13 @@ mod tests {
 
     #[test]
     fn updates_become_events() {
-        let chunk =
-            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"}});
+        let chunk = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"}});
         assert_eq!(
             map_update(&chunk),
             [EventBody::MessageDelta { text: "Hi".into() }]
         );
 
-        let thought =
-            json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm"}});
+        let thought = json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm"}});
         assert_eq!(
             map_update(&thought),
             [EventBody::ThoughtDelta { text: "Hmm".into() }]
@@ -470,8 +470,7 @@ mod tests {
             }]
         );
 
-        let running =
-            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress"});
+        let running = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress"});
         assert!(map_update(&running).is_empty());
 
         let paths = json!({
@@ -615,8 +614,12 @@ mod tests {
         assert!(failure_in_reply("Fixed the bug in add().", "", false).is_none());
         let overloaded = "Selected model is at capacity. Please try a different model.";
         assert_eq!(
-            failure_in_reply(&format!("Looking at the tests.\n\n{overloaded}\n\n"), "", true)
-                .as_deref(),
+            failure_in_reply(
+                &format!("Looking at the tests.\n\n{overloaded}\n\n"),
+                "",
+                true
+            )
+            .as_deref(),
             Some(overloaded)
         );
         let glued = "Looking at the failing test.Flex capacity unavailable.\n\n";

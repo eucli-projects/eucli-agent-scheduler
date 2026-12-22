@@ -50,9 +50,7 @@ fn write_mock_agents_toml(path: &Path, mock_bin: &str) {
     std::fs::write(path, rendered).expect("write temporary agents.toml");
 }
 
-async fn read_http_head(
-    reader: &mut BufReader<TcpStream>,
-) -> (u16, String, Option<usize>, bool) {
+async fn read_http_head(reader: &mut BufReader<TcpStream>) -> (u16, String, Option<usize>, bool) {
     let mut status_line = String::new();
     let n = tokio::time::timeout(E2E_TIMEOUT, reader.read_line(&mut status_line))
         .await
@@ -119,7 +117,10 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Vec<u8> {
             break;
         }
         let mut chunk = vec![0u8; len];
-        reader.read_exact(&mut chunk).await.expect("read chunk data");
+        reader
+            .read_exact(&mut chunk)
+            .await
+            .expect("read chunk data");
         body.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         reader
@@ -418,7 +419,10 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     .expect("initialize AuthConfig");
 
     let profile_path = config.data_dir.join("service-profile.json");
-    assert!(profile_path.is_file(), "service-profile.json should be created");
+    assert!(
+        profile_path.is_file(),
+        "service-profile.json should be created"
+    );
     let profile_json: Value = serde_json::from_str(
         &std::fs::read_to_string(&profile_path).expect("read service-profile.json"),
     )
@@ -551,7 +555,8 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     }
 
     let after_turn1 = poll_session_until(addr, &api_key, &session_id, "turn 1 idle", |d| {
-        d["record"]["state"] == "idle" && d["snapshot"]["last_seq"].as_u64().unwrap() >= prev_sse_seq
+        d["record"]["state"] == "idle"
+            && d["snapshot"]["last_seq"].as_u64().unwrap() >= prev_sse_seq
     })
     .await;
     assert!(
@@ -583,9 +588,7 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     )
     .await;
     assert_eq!(status, 200);
-    let all_events = full_events_body["events"]
-        .as_array()
-        .expect("events array");
+    let all_events = full_events_body["events"].as_array().expect("events array");
     assert!(!all_events.is_empty());
     for (idx, ev) in all_events.iter().enumerate() {
         assert_eq!(
@@ -672,10 +675,11 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     assert_eq!(perm_resp["answered"], true);
     assert_eq!(perm_resp["request_id"], req_id);
 
-    let after_perm = poll_session_until(addr, &api_key, &session_id, "idle after permission", |d| {
-        d["record"]["state"] == "idle"
-    })
-    .await;
+    let after_perm =
+        poll_session_until(addr, &api_key, &session_id, "idle after permission", |d| {
+            d["record"]["state"] == "idle"
+        })
+        .await;
     assert!(
         after_perm["snapshot"]["pending_permissions"]
             .as_array()

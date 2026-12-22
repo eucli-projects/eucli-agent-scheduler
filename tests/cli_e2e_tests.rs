@@ -273,8 +273,8 @@ impl TestServer {
             .to_string();
         assert_eq!(profile["port"].as_u64(), Some(u64::from(addr.port())));
 
-        let store = Store::open(config.data_dir.join("scheduler.db"))
-            .expect("open the SQLite WAL store");
+        let store =
+            Store::open(config.data_dir.join("scheduler.db")).expect("open the SQLite WAL store");
         let manager = SessionManager::new(config.clone(), registry, store, Arc::new(AcpDriver))
             .expect("create SessionManager with AcpDriver");
         let app = build_router(Arc::new(AppState::new(config, auth, manager.clone())));
@@ -362,7 +362,12 @@ fn write_mock_agents_toml(path: &Path, mock_bin: &str) {
 }
 
 /// Poll `eucli-as session show <id>` until `predicate` accepts the detail.
-async fn poll_session_detail<F>(cli: &CliHarness, session_id: &str, what: &str, predicate: F) -> Value
+async fn poll_session_detail<F>(
+    cli: &CliHarness,
+    session_id: &str,
+    what: &str,
+    predicate: F,
+) -> Value
 where
     F: Fn(&Value) -> bool,
 {

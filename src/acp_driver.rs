@@ -11,9 +11,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, InitializeResponse,
     NewSessionRequest, PermissionOption as AcpPermissionOption, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent, ToolKind,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -147,8 +147,10 @@ async fn run_driver(
     });
 
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<Value>();
-    let (permission_tx, permission_rx) =
-        mpsc::unbounded_channel::<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>();
+    let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(
+        RequestPermissionRequest,
+        Responder<RequestPermissionResponse>,
+    )>();
 
     let closed_by_command = Arc::new(AtomicBool::new(false));
     let driver_error: Arc<Mutex<Option<DriverError>>> = Arc::default();
@@ -235,10 +237,12 @@ async fn run_driver(
 }
 
 fn describe_acp_error(error: &agent_client_protocol::Error) -> String {
-    match serde_json::to_value(error)
-        .ok()
-        .and_then(|value| value.get("data").and_then(Value::as_str).map(str::to_string))
-    {
+    match serde_json::to_value(error).ok().and_then(|value| {
+        value
+            .get("data")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }) {
         Some(data) => data,
         None => error.to_string(),
     }
@@ -274,8 +278,10 @@ struct DriverInner {
     commands: mpsc::UnboundedReceiver<DriverCommand>,
     signals: mpsc::UnboundedSender<DriverSignal>,
     notify_rx: mpsc::UnboundedReceiver<Value>,
-    permission_rx:
-        mpsc::UnboundedReceiver<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>,
+    permission_rx: mpsc::UnboundedReceiver<(
+        RequestPermissionRequest,
+        Responder<RequestPermissionResponse>,
+    )>,
     closed_by_command: Arc<AtomicBool>,
 }
 
@@ -290,10 +296,9 @@ impl DriverInner {
 
     async fn drive(mut self, cx: ConnectionTo<Agent>) -> Result<(), DriverError> {
         let init: InitializeResponse = cx
-            .send_request(
-                InitializeRequest::new(ProtocolVersion::V1)
-                    .client_info(Implementation::new("eucli-agent-scheduler", env!("CARGO_PKG_VERSION"))),
-            )
+            .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(
+                Implementation::new("eucli-agent-scheduler", env!("CARGO_PKG_VERSION")),
+            ))
             .block_task()
             .await
             .map_err(map_acp_err)?;
@@ -458,7 +463,10 @@ impl DriverInner {
                 None => {
                     self.emit_notice(
                         None,
-                        format!("{} offers no model option; model {model} is not applied", spec.id),
+                        format!(
+                            "{} offers no model option; model {model} is not applied",
+                            spec.id
+                        ),
                     );
                 }
             }
@@ -474,10 +482,7 @@ impl DriverInner {
                     match self.set_option(cx, session, options, &id, &value).await {
                         Ok(()) => self.emit_event(
                             None,
-                            EventBody::ConfigChanged {
-                                option: id,
-                                value,
-                            },
+                            EventBody::ConfigChanged { option: id, value },
                             None,
                         ),
                         Err(err) => {
@@ -506,10 +511,7 @@ impl DriverInner {
                     match self.set_option(cx, session, options, &id, &value).await {
                         Ok(()) => self.emit_event(
                             None,
-                            EventBody::ConfigChanged {
-                                option: id,
-                                value,
-                            },
+                            EventBody::ConfigChanged { option: id, value },
                             None,
                         ),
                         Err(err) => {
@@ -523,13 +525,19 @@ impl DriverInner {
                 (Some(_), None) => {
                     self.emit_notice(
                         None,
-                        format!("{} has no mapping for mode {mode}; mode is not applied", spec.id),
+                        format!(
+                            "{} has no mapping for mode {mode}; mode is not applied",
+                            spec.id
+                        ),
                     );
                 }
                 (None, _) => {
                     self.emit_notice(
                         None,
-                        format!("{} offers no mode option; mode {mode} is not applied", spec.id),
+                        format!(
+                            "{} offers no mode option; mode {mode} is not applied",
+                            spec.id
+                        ),
                     );
                 }
             }
@@ -760,7 +768,9 @@ impl DriverInner {
             }
         }
 
-        let _ = self.signals.send(DriverSignal::TurnCompleted { turn: turn.id });
+        let _ = self
+            .signals
+            .send(DriverSignal::TurnCompleted { turn: turn.id });
     }
 
     fn handle_permission(
@@ -850,9 +860,9 @@ impl DriverInner {
 
         let chosen = pick_permission_option(&self.cfg.agent_spec.reject, &request.options, allow);
         let outcome = match &chosen {
-            Some(option_id) => {
-                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id.clone()))
-            }
+            Some(option_id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                option_id.clone(),
+            )),
             None => RequestPermissionOutcome::Cancelled,
         };
         let _ = responder.respond(RequestPermissionResponse::new(outcome));
@@ -902,9 +912,9 @@ impl DriverInner {
         };
 
         let outcome = match &chosen {
-            Some(option_id) => {
-                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id.clone()))
-            }
+            Some(option_id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                option_id.clone(),
+            )),
             None => RequestPermissionOutcome::Cancelled,
         };
 
@@ -968,9 +978,9 @@ impl DriverInner {
 
     fn cancel_all_pending(&self, pending: &mut BTreeMap<String, PendingPermission>, by: &str) {
         for (request_id, open) in std::mem::take(pending) {
-            let _ = open
-                .responder
-                .respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+            let _ = open.responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            ));
             self.emit_event(
                 open.turn,
                 EventBody::PermissionAnswered {

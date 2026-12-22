@@ -264,9 +264,8 @@ impl AgentDriver for FakeAgentDriver {
                             .cancelled_sessions
                             .push(cfg.session_id.clone());
                         if let Some((req_id, turn)) = pending_perm.take() {
-                            let _ = signals.send(DriverSignal::PermissionResolved {
-                                request_id: req_id,
-                            });
+                            let _ = signals
+                                .send(DriverSignal::PermissionResolved { request_id: req_id });
                             let _ = signals.send(DriverSignal::Event {
                                 turn: Some(turn),
                                 body: EventBody::TurnFinished {
@@ -338,12 +337,21 @@ async fn send_req(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let json = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {}", String::from_utf8_lossy(&bytes)));
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON body ({e}): {}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
     (status, json)
 }
 
-fn json_request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+fn json_request(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Request<Body> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = token {
         builder = builder.header("Authorization", format!("Bearer {tok}"));
@@ -358,11 +366,7 @@ fn json_request(method: &str, uri: &str, token: Option<&str>, body: Option<Value
     }
 }
 
-async fn wait_for_session_state(
-    app: &Router,
-    session_id: &str,
-    expected: &str,
-) -> Value {
+async fn wait_for_session_state(app: &Router, session_id: &str, expected: &str) -> Value {
     for _ in 0..100 {
         let (status, detail) = send_req(
             app,
@@ -564,7 +568,12 @@ async fn session_lifecycle_errors_and_state_filtering() {
     // Unknown session -> 404 not_found
     let (status, body) = send_req(
         &h.app,
-        json_request("GET", "/v1/sessions/no-such-session", Some(TEST_TOKEN), None),
+        json_request(
+            "GET",
+            "/v1/sessions/no-such-session",
+            Some(TEST_TOKEN),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -883,9 +892,7 @@ async fn read_http_sse_frames(
     expected_frames: usize,
 ) -> (u16, String, Vec<SseFrame>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
-    );
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -930,11 +937,9 @@ async fn read_http_sse_frames(
     while frames.len() < expected_frames && tokio::time::Instant::now() < deadline {
         let chunk_str = if is_chunked {
             let mut size_line = String::new();
-            let read_res = tokio::time::timeout(
-                Duration::from_secs(2),
-                reader.read_line(&mut size_line),
-            )
-            .await;
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut size_line))
+                    .await;
             let n = match read_res {
                 Ok(Ok(n)) => n,
                 _ => break,
@@ -1066,9 +1071,8 @@ async fn sse_stream_delivers_events_and_resumes_from_after_seq_and_last_event_id
 
     // Stream live events starting with ?after_seq=0 using ?token= query auth
     let stream_path = format!("/v1/sessions/{session_id}/stream?after_seq=0&token={TEST_TOKEN}");
-    let sse_handle = tokio::spawn(async move {
-        read_http_sse_frames(addr, &stream_path, &[], 5).await
-    });
+    let sse_handle =
+        tokio::spawn(async move { read_http_sse_frames(addr, &stream_path, &[], 5).await });
 
     // Send a prompt while SSE stream is open:
     // Expected events: seq 1 (session.started), 2 (turn.started), 3 (message.delta), 4 (message.delta), 5 (turn.finished)
@@ -1120,10 +1124,7 @@ async fn sse_stream_delivers_events_and_resumes_from_after_seq_and_last_event_id
     let (status_code, _, resumed_header) = read_http_sse_frames(
         addr,
         &resume_header_path,
-        &[
-            ("Authorization", &bearer_header),
-            ("Last-Event-ID", "3"),
-        ],
+        &[("Authorization", &bearer_header), ("Last-Event-ID", "3")],
         2,
     )
     .await;

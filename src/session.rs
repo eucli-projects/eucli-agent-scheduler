@@ -10,7 +10,9 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::driver::{AgentDriver, DriverCommand, DriverError, DriverLaunchConfig, DriverSignal, PermissionDecision};
+use crate::driver::{
+    AgentDriver, DriverCommand, DriverError, DriverLaunchConfig, DriverSignal, PermissionDecision,
+};
 use crate::event::{Event, EventBody, ProgressSnapshot, SessionState};
 use crate::store::{SessionRecord, Store, StoreError};
 
@@ -192,7 +194,10 @@ impl SessionHandle {
 
     pub async fn detail(&self) -> Result<SessionDetail, SessionError> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(ActorCommand::GetDetail { reply: tx }).is_ok()
+        if self
+            .cmd_tx
+            .send(ActorCommand::GetDetail { reply: tx })
+            .is_ok()
             && let Ok(detail) = rx.await
         {
             return Ok(detail);
@@ -239,9 +244,9 @@ impl SessionHandle {
                 reply: tx,
             })
             .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?;
-        let driver_rx = rx
-            .await
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))??;
+        let driver_rx = rx.await.map_err(|_| {
+            SessionError::InvalidState(format!("session '{}' has ended", self.id))
+        })??;
         let driver_res = driver_rx.await.map_err(|_| DriverError::Closed)?;
         driver_res.map_err(|err| match err {
             DriverError::PermissionNotFound(req_id) => SessionError::PermissionNotFound(req_id),
@@ -272,9 +277,15 @@ impl SessionHandle {
 
     /// Subscribes to all events with `seq > after_seq`, replaying persisted history first and
     /// transitioning seamlessly to live broadcast events without gaps or duplicates.
-    pub async fn subscribe_from(&self, after_seq: u64) -> Result<SessionSubscription, SessionError> {
+    pub async fn subscribe_from(
+        &self,
+        after_seq: u64,
+    ) -> Result<SessionSubscription, SessionError> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(ActorCommand::Subscribe { reply: tx }).is_ok()
+        if self
+            .cmd_tx
+            .send(ActorCommand::Subscribe { reply: tx })
+            .is_ok()
             && let Ok(broadcast_rx) = rx.await
         {
             return Ok(spawn_live_subscription(
@@ -298,7 +309,10 @@ impl SessionHandle {
 }
 
 /// Reconstructs a `SessionDetail` for an inactive/historical session from SQLite.
-pub fn load_detail_from_store(store: &Store, session_id: &str) -> Result<SessionDetail, SessionError> {
+pub fn load_detail_from_store(
+    store: &Store,
+    session_id: &str,
+) -> Result<SessionDetail, SessionError> {
     let record = store
         .get_session(session_id)?
         .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
@@ -357,7 +371,8 @@ fn spawn_live_subscription(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx).await
+                    if !pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx)
+                        .await
                     {
                         return;
                     }
