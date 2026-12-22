@@ -210,7 +210,9 @@ impl Store {
         last_error: Option<&str>,
     ) -> Result<(), StoreError> {
         let now = now_rfc3339();
-        let turn_i64 = current_turn.map(|t| to_i64(t, "current_turn")).transpose()?;
+        let turn_i64 = current_turn
+            .map(|t| to_i64(t, "current_turn"))
+            .transpose()?;
         let pid_i64 = pid.map(i64::from);
 
         let conn = self.lock_conn()?;
@@ -485,7 +487,14 @@ impl Store {
                 INSERT INTO events (session_id, seq, ts, turn, event_type, body_json, raw_json)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
                 ",
-                params![session_id, next_seq_i64, ts, current_turn, event_type, body_json],
+                params![
+                    session_id,
+                    next_seq_i64,
+                    ts,
+                    current_turn,
+                    event_type,
+                    body_json
+                ],
             )?;
 
             tx.execute(
@@ -719,11 +728,21 @@ mod tests {
             .insert_session(&sample_new_session("s-run", SessionState::Starting))
             .unwrap();
         store
-            .update_session_state("s-run", SessionState::Running, Some(2), Some(999), None, None)
+            .update_session_state(
+                "s-run",
+                SessionState::Running,
+                Some(2),
+                Some(999),
+                None,
+                None,
+            )
             .unwrap();
 
         store
-            .insert_session(&sample_new_session("s-wait", SessionState::WaitingPermission))
+            .insert_session(&sample_new_session(
+                "s-wait",
+                SessionState::WaitingPermission,
+            ))
             .unwrap();
         store
             .insert_session(&sample_new_session("s-err", SessionState::Error))

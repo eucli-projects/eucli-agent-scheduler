@@ -8,16 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
-    ContentBlock, ContentChunk, Implementation, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, Plan,
-    PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-    SetSessionModeRequest, SetSessionModeResponse, TextContent, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
+    ContentChunk, Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
+    PlanEntryStatus, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, TextContent,
+    ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -188,7 +187,11 @@ async fn run_prompt(
             ),
         ]);
         send_update(&cx, &session_id, SessionUpdate::Plan(plan));
-        send_update(&cx, &session_id, thought_chunk("Analyzing workspace files..."));
+        send_update(
+            &cx,
+            &session_id,
+            thought_chunk("Analyzing workspace files..."),
+        );
 
         let tool_started = ToolCall::new("tool-1", "Read Cargo.toml")
             .kind(ToolKind::Read)
@@ -362,9 +365,7 @@ async fn main() -> agent_client_protocol::Result<()> {
                     .lock()
                     .map(|o| o.clone())
                     .unwrap_or_default();
-                responder.respond(
-                    NewSessionResponse::new("mock-session-1").config_options(options),
-                )
+                responder.respond(NewSessionResponse::new("mock-session-1").config_options(options))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -405,7 +406,10 @@ async fn main() -> agent_client_protocol::Result<()> {
         )
         .on_receive_notification(
             async move |cancel: CancelNotification, _cx| {
-                eprintln!("mock_acp_agent: cancel notification session={}", cancel.session_id.0);
+                eprintln!(
+                    "mock_acp_agent: cancel notification session={}",
+                    cancel.session_id.0
+                );
                 cancel_state.trigger_cancel(&cancel.session_id.0);
                 Ok(())
             },

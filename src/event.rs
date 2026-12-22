@@ -568,7 +568,9 @@ impl ProgressSnapshot {
     }
 
     fn append_assistant_text(&mut self, text: &str) {
-        self.assistant_chars = self.assistant_chars.saturating_add(text.chars().count() as u64);
+        self.assistant_chars = self
+            .assistant_chars
+            .saturating_add(text.chars().count() as u64);
         self.assistant_text_preview.push_str(text);
         truncate_preview_tail(&mut self.assistant_text_preview, PREVIEW_MAX_BYTES);
     }
@@ -650,7 +652,12 @@ mod tests {
                 EventBody::ThoughtDelta { text: "t".into() },
                 "thought.delta",
             ),
-            (EventBody::Message { text: "full".into() }, "message"),
+            (
+                EventBody::Message {
+                    text: "full".into(),
+                },
+                "message",
+            ),
             (
                 EventBody::ToolStarted {
                     id: "t1".into(),

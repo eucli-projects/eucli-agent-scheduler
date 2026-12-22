@@ -507,17 +507,17 @@ async fn crash_emits_exited_error_with_stderr_context() {
         })
         .unwrap();
 
-    let signals = collect_until(&mut sig_rx, |s| {
-        matches!(s, DriverSignal::Exited { .. })
-    })
-    .await;
+    let signals = collect_until(&mut sig_rx, |s| matches!(s, DriverSignal::Exited { .. })).await;
 
     let exited = signals.iter().find_map(|s| match s {
         DriverSignal::Exited { reason, is_error } => Some((reason.clone(), *is_error)),
         _ => None,
     });
     let (reason, is_error) = exited.expect("expected Exited signal");
-    assert!(is_error, "expected is_error=true on crash, got reason={reason}");
+    assert!(
+        is_error,
+        "expected is_error=true on crash, got reason={reason}"
+    );
     assert!(
         reason.contains("simulated fatal crash triggered"),
         "expected stderr context in reason, got: {reason}"

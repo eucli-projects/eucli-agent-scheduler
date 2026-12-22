@@ -163,8 +163,8 @@ where
         None => launch.instance,
     };
 
-    let api_key = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_API_KEY"])
-        .map(|v| v.trim().to_string());
+    let api_key =
+        non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_API_KEY"]).map(|v| v.trim().to_string());
 
     let max_concurrent_sessions =
         parse_positive_usize(&get_env, "EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", 16)?;
@@ -175,9 +175,8 @@ where
         "EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS",
         300,
     )?;
-    let agents_file =
-        non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_AGENTS_FILE"])
-            .map(|v| PathBuf::from(v.trim()));
+    let agents_file = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_AGENTS_FILE"])
+        .map(|v| PathBuf::from(v.trim()));
 
     Ok(ServerConfig {
         host,
@@ -295,13 +294,13 @@ mod tests {
             ("EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", "32"),
             ("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "600"),
             ("EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS", "120"),
-            ("EUCLI_AGENT_SCHEDULER_AGENTS_FILE", "/etc/eucli/agents.toml"),
+            (
+                "EUCLI_AGENT_SCHEDULER_AGENTS_FILE",
+                "/etc/eucli/agents.toml",
+            ),
         ]);
-        let cfg = load_config_from_env_with_exe(
-            |k| env.get(k).map(|s| s.to_string()),
-            Some(&exe),
-        )
-        .unwrap();
+        let cfg = load_config_from_env_with_exe(|k| env.get(k).map(|s| s.to_string()), Some(&exe))
+            .unwrap();
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9999);
         assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));

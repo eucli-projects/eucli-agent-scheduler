@@ -137,10 +137,11 @@ impl AgentRegistry {
         if let Some(dir) = data_dir {
             let local_file = dir.join("agents.toml");
             if local_file.exists() {
-                let text = fs::read_to_string(&local_file).map_err(|source| AgentError::ReadFile {
-                    path: local_file.clone(),
-                    source,
-                })?;
+                let text =
+                    fs::read_to_string(&local_file).map_err(|source| AgentError::ReadFile {
+                        path: local_file.clone(),
+                        source,
+                    })?;
                 loaded_files.push((local_file.display().to_string(), text));
             }
         }
@@ -183,12 +184,13 @@ impl AgentRegistry {
 
         let mut agents = BTreeMap::new();
         for (id, table) in merged {
-            let mut spec: AgentSpec = toml::Value::Table(table).try_into().map_err(|err| {
-                AgentError::InvalidSpec {
-                    id: id.clone(),
-                    message: err.to_string(),
-                }
-            })?;
+            let mut spec: AgentSpec =
+                toml::Value::Table(table)
+                    .try_into()
+                    .map_err(|err| AgentError::InvalidSpec {
+                        id: id.clone(),
+                        message: err.to_string(),
+                    })?;
             if spec.command.is_empty() || spec.command[0].trim().is_empty() {
                 return Err(AgentError::InvalidSpec {
                     id,
@@ -251,10 +253,7 @@ impl AgentRegistry {
     }
 
     pub fn probe_all(&self) -> Vec<AgentProbe> {
-        self.agents
-            .keys()
-            .filter_map(|id| self.probe(id))
-            .collect()
+        self.agents.keys().filter_map(|id| self.probe(id)).collect()
     }
 }
 
@@ -289,8 +288,7 @@ pub fn probe_executable_with_env(
 
     let pathext = parse_pathext(pathext_env);
     let candidate = Path::new(trimmed);
-    let has_separator =
-        trimmed.contains('/') || trimmed.contains('\\') || candidate.is_absolute();
+    let has_separator = trimmed.contains('/') || trimmed.contains('\\') || candidate.is_absolute();
 
     if has_separator {
         let resolved = find_in_dir_with_exts(

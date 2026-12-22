@@ -362,9 +362,7 @@ impl SessionManager {
         if self.store.get_session(id)?.is_none() {
             return Err(ManagerError::NotFound(id.to_string()));
         }
-        Ok(self
-            .store
-            .list_events(id, after_seq, limit, include_raw)?)
+        Ok(self.store.list_events(id, after_seq, limit, include_raw)?)
     }
 
     pub async fn subscribe_events(
@@ -389,11 +387,7 @@ impl SessionManager {
         ))
     }
 
-    pub async fn stop_and_delete_session(
-        &self,
-        id: &str,
-        purge: bool,
-    ) -> Result<(), ManagerError> {
+    pub async fn stop_and_delete_session(&self, id: &str, purge: bool) -> Result<(), ManagerError> {
         let active_handle = {
             let mut guard = self
                 .active

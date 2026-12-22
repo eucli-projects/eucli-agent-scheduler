@@ -137,7 +137,9 @@ impl AgentDriver for FakeAgentDriver {
 
                         let _ = signals.send(DriverSignal::Event {
                             turn: Some(turn),
-                            body: EventBody::TurnStarted { prompt: text.clone() },
+                            body: EventBody::TurnStarted {
+                                prompt: text.clone(),
+                            },
                             raw: None,
                         });
 
@@ -383,13 +385,8 @@ async fn create_session_ready_and_send_prompt() {
         chunks_per_turn: 3,
         chunk_delay_ms: 5,
     }));
-    let mgr = SessionManager::new(
-        test_config(&tmp, 4, 60),
-        registry,
-        store,
-        driver.clone(),
-    )
-    .unwrap();
+    let mgr =
+        SessionManager::new(test_config(&tmp, 4, 60), registry, store, driver.clone()).unwrap();
 
     // Unknown agent returns UnknownAgent
     let mut bad_agent = make_params(&tmp);
@@ -435,9 +432,21 @@ async fn create_session_ready_and_send_prompt() {
     assert_eq!(after.snapshot.usage.output_tokens, Some(5));
 
     let events = mgr.list_events(&id, 0, 100, false).await.unwrap();
-    assert!(events.iter().any(|e| matches!(e.body, EventBody::SessionStarted { .. })));
-    assert!(events.iter().any(|e| matches!(e.body, EventBody::TurnStarted { .. })));
-    assert!(events.iter().any(|e| matches!(e.body, EventBody::TurnFinished { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::SessionStarted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::TurnStarted { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.body, EventBody::TurnFinished { .. }))
+    );
 
     mgr.shutdown().await;
     assert_eq!(mgr.active_count(), 0);
@@ -449,13 +458,7 @@ async fn rejects_sessions_when_max_concurrent_sessions_reached() {
     let store = Store::open(tmp.path().join("scheduler.db")).unwrap();
     let registry = AgentRegistry::builtin().unwrap();
     let driver = Arc::new(FakeAgentDriver::new(FakeMode::default()));
-    let mgr = SessionManager::new(
-        test_config(&tmp, 2, 60),
-        registry,
-        store,
-        driver,
-    )
-    .unwrap();
+    let mgr = SessionManager::new(test_config(&tmp, 2, 60), registry, store, driver).unwrap();
 
     let s1 = mgr.create_session(make_params(&tmp)).await.unwrap();
     let s2 = mgr.create_session(make_params(&tmp)).await.unwrap();
@@ -501,13 +504,8 @@ async fn queues_prompts_in_order_and_rejects_when_allow_queue_is_false() {
         })
         .with_ready_gate(Arc::clone(&ready_gate)),
     );
-    let mgr = SessionManager::new(
-        test_config(&tmp, 4, 60),
-        registry,
-        store,
-        driver.clone(),
-    )
-    .unwrap();
+    let mgr =
+        SessionManager::new(test_config(&tmp, 4, 60), registry, store, driver.clone()).unwrap();
 
     // Prompt while Starting: allow_queue=false -> Conflict, allow_queue=true -> queued!
     let created = mgr.create_session(make_params(&tmp)).await.unwrap();
@@ -595,7 +593,11 @@ async fn subscribe_from_replays_history_and_recovers_from_lag_without_gaps_or_du
     }));
     let launch_cfg = DriverLaunchConfig {
         session_id: record.id.clone(),
-        agent_spec: AgentRegistry::builtin().unwrap().get("codex").unwrap().clone(),
+        agent_spec: AgentRegistry::builtin()
+            .unwrap()
+            .get("codex")
+            .unwrap()
+            .clone(),
         cwd: tmp.path().to_path_buf(),
         model: None,
         effort: None,
@@ -605,7 +607,8 @@ async fn subscribe_from_replays_history_and_recovers_from_lag_without_gaps_or_du
         env: BTreeMap::new(),
     };
 
-    let handle = SessionHandle::spawn_with_capacity(record, launch_cfg, store.clone(), driver, 60, 8);
+    let handle =
+        SessionHandle::spawn_with_capacity(record, launch_cfg, store.clone(), driver, 60, 8);
 
     // Wait until Ready
     loop {
@@ -616,7 +619,10 @@ async fn subscribe_from_replays_history_and_recovers_from_lag_without_gaps_or_du
     }
 
     // Run turn 1 to create persisted history before subscribing.
-    handle.send_prompt("first".to_string(), false).await.unwrap();
+    handle
+        .send_prompt("first".to_string(), false)
+        .await
+        .unwrap();
     loop {
         if handle.detail().await.unwrap().record.state == SessionState::Idle {
             break;
@@ -677,13 +683,8 @@ async fn manual_permission_transitions_waiting_permission_to_running_to_idle() {
     let driver = Arc::new(FakeAgentDriver::new(FakeMode::RequirePermission {
         request_id: "perm-1".to_string(),
     }));
-    let mgr = SessionManager::new(
-        test_config(&tmp, 4, 60),
-        registry,
-        store,
-        driver.clone(),
-    )
-    .unwrap();
+    let mgr =
+        SessionManager::new(test_config(&tmp, 4, 60), registry, store, driver.clone()).unwrap();
 
     let created = mgr.create_session(make_params(&tmp)).await.unwrap();
     let id = created.record.id.clone();
@@ -740,13 +741,8 @@ async fn idle_ttl_expires_and_stops_session_automatically() {
     let store = Store::open(tmp.path().join("scheduler.db")).unwrap();
     let registry = AgentRegistry::builtin().unwrap();
     let driver = Arc::new(FakeAgentDriver::new(FakeMode::default()));
-    let mgr = SessionManager::new(
-        test_config(&tmp, 4, 60),
-        registry,
-        store,
-        driver.clone(),
-    )
-    .unwrap();
+    let mgr =
+        SessionManager::new(test_config(&tmp, 4, 60), registry, store, driver.clone()).unwrap();
 
     let mut params = make_params(&tmp);
     params.idle_ttl_secs = Some(1);
@@ -822,7 +818,10 @@ async fn restart_hydration_marks_stale_sessions_stopped_and_preserves_history_qu
     assert_eq!(detail.snapshot.state, SessionState::Stopped);
     assert_eq!(detail.snapshot.assistant_text_preview, "chunk-0 chunk-1 ");
 
-    let all = mgr2.list_sessions(Some(SessionState::Stopped)).await.unwrap();
+    let all = mgr2
+        .list_sessions(Some(SessionState::Stopped))
+        .await
+        .unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].record.id, session_id);
 
@@ -864,13 +863,8 @@ async fn cancel_clears_queued_prompts_and_notifies_driver() {
         chunks_per_turn: 10,
         chunk_delay_ms: 20,
     }));
-    let mgr = SessionManager::new(
-        test_config(&tmp, 4, 60),
-        registry,
-        store,
-        driver.clone(),
-    )
-    .unwrap();
+    let mgr =
+        SessionManager::new(test_config(&tmp, 4, 60), registry, store, driver.clone()).unwrap();
 
     let created = mgr.create_session(make_params(&tmp)).await.unwrap();
     let id = created.record.id.clone();
@@ -888,7 +882,10 @@ async fn cancel_clears_queued_prompts_and_notifies_driver() {
 
     assert!(driver.cancelled_sessions().contains(&id));
     // Queued prompt should not have been executed after cancel.
-    assert_eq!(driver.executed_prompts(&id), vec![(1, "turn-1".to_string())]);
+    assert_eq!(
+        driver.executed_prompts(&id),
+        vec![(1, "turn-1".to_string())]
+    );
 
     mgr.shutdown().await;
 }

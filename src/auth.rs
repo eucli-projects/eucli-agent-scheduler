@@ -76,23 +76,22 @@ impl AuthConfig {
             });
         }
 
-        let existing = match fs::read_to_string(&profile_path) {
-            Ok(raw) => Some(
-                serde_json::from_str::<ServiceProfile>(&raw).map_err(|source| {
-                    AuthError::ParseProfile {
+        let existing =
+            match fs::read_to_string(&profile_path) {
+                Ok(raw) => Some(serde_json::from_str::<ServiceProfile>(&raw).map_err(
+                    |source| AuthError::ParseProfile {
                         path: profile_path.clone(),
                         source,
-                    }
-                })?,
-            ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(AuthError::ReadProfile {
-                    path: profile_path,
-                    source,
-                });
-            }
-        };
+                    },
+                )?),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(source) => {
+                    return Err(AuthError::ReadProfile {
+                        path: profile_path,
+                        source,
+                    });
+                }
+            };
 
         if let Some(prev) = existing {
             let trimmed_key = prev.api_key.trim();
@@ -242,7 +241,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let auth1 = AuthConfig::load_or_init(tmp.path(), 9380, Some("s1".into()), None).unwrap();
         assert_eq!(auth1.api_key().len(), 64);
-        assert!(auth1.api_key().chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert!(
+            auth1
+                .api_key()
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        );
         assert!(auth1.profile_path.is_file());
 
         // Second init without env key reuses existing key and updates port/suffix if changed.

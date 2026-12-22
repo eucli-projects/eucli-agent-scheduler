@@ -47,7 +47,10 @@ impl LaunchConfig {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => {
-                return Err(format!("failed to read launch config {}: {error}", path.display()));
+                return Err(format!(
+                    "failed to read launch config {}: {error}",
+                    path.display()
+                ));
             }
         };
         Self::parse(&text)
