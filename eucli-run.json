@@ -1,0 +1,11 @@
+{
+  "$comment": "eucli-agent-scheduler 动作清单（eucli-run.json），默认工作目录为仓库根目录。",
+  "actions": {
+    "build": "cargo build --locked --release",
+    "test": "cargo test --locked",
+    "fmt-check": "cargo fmt --all -- --check",
+    "clippy": "cargo clippy --locked --all-targets -- -D warnings",
+    "ci-status": "gh run list --limit 5",
+    "ci-watch": "gh run watch --interval 30 --exit-status"
+  }
+}
