@@ -24,6 +24,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `windows-x86_64`、`linux-x86_64`、`linux-aarch64` 三平台上运行相同的格式、Clippy、全量测试与双二进制发布构建，并上传各平台编译产物。
+仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `windows-x86_64`、`linux-x86_64`、`linux-aarch64` 三平台上运行相同的格式、Clippy、全量测试与双二进制发布构建，并上传各平台编译产物。也可通过根目录 `eucli-run.json` 登记的 `ci-status` / `ci-watch`（30 秒安全间隔）查看云端 CI 状态。
 
 <!-- edm-dep: Cargo.toml @ 63efe0343dbe -->
