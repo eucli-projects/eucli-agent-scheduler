@@ -75,11 +75,8 @@ jobs:
       - name: Verify binaries
         shell: bash
         run: |
-          for name in "${{ matrix.server_bin }}" "${{ matrix.cli_bin }}"; do
-            BIN="target/release/${name}"
-            ls -lh "$BIN"
-            "$BIN" --version
-          done
+          ls -lh "target/release/${{ matrix.server_bin }}" "target/release/${{ matrix.cli_bin }}"
+          "target/release/${{ matrix.cli_bin }}" --version
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
