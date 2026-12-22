@@ -31,7 +31,7 @@
 
 精确请求/响应字段定义以 `src/api.rs` 为准。
 
-<!-- edm-dep: src/config.rs @ a9dd9f2776a9 -->
-<!-- edm-dep: src/auth.rs @ a499a0396a84 -->
+<!-- edm-dep: src/config.rs @ 34a722218ae6 -->
+<!-- edm-dep: src/auth.rs @ 34a722218ae6 -->
 <!-- edm-dep: src/api.rs @ f0613205b23d -->
 <!-- edm-dep: agents.toml @ a499a0396a84 -->
