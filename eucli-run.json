@@ -5,6 +5,7 @@
     "test": "cargo test --locked",
     "fmt-check": "cargo fmt --all -- --check",
     "clippy": "cargo clippy --locked --all-targets -- -D warnings",
+    "doc-check": "edm check --strict .",
     "ci-status": "gh run list --limit 5",
     "ci-watch": "gh run watch --interval 30 --exit-status"
   }
