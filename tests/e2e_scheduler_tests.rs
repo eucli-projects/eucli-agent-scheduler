@@ -1,13 +1,24 @@
+use std::io::{Cursor, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eucli_agent_scheduler::acp_driver::AcpDriver;
-use eucli_agent_scheduler::agents::AgentRegistry;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use eucli_agent_scheduler::attachments::AttachmentStore;
 use eucli_agent_scheduler::auth::AuthConfig;
 use eucli_agent_scheduler::config::ServerConfig;
 use eucli_agent_scheduler::manager::SessionManager;
+use eucli_agent_scheduler::plugin::driver::PluginAgentDriver;
+use eucli_agent_scheduler::plugin::host::PluginHost;
+use eucli_agent_scheduler::plugin::lifecycle::PluginLifecycleManager;
+use eucli_agent_scheduler::plugin::manifest::{
+    BinarySpec, HostingSpec, PLUGIN_PROTOCOL_VERSION, PluginCapabilities, PluginManifest,
+    RestartPolicy, StartPolicy,
+};
+use eucli_agent_scheduler::plugin::store_index::StoreIndexClient;
+use eucli_agent_scheduler::plugin::{DrainSessionsHook, HostLifecycleHooks};
 use eucli_agent_scheduler::store::Store;
 use eucli_agent_scheduler::{AppState, build_router};
 use serde_json::{Value, json};
@@ -15,6 +26,8 @@ use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 const E2E_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -32,22 +45,65 @@ struct SseFrame {
     data: Value,
 }
 
-fn write_mock_agents_toml(path: &Path, mock_bin: &str) {
-    let mut agent_table = toml::Table::new();
-    agent_table.insert("kind".to_string(), toml::Value::String("acp".to_string()));
-    agent_table.insert(
-        "command".to_string(),
-        toml::Value::Array(vec![toml::Value::String(mock_bin.to_string())]),
-    );
+fn current_target_binary_rel() -> String {
+    if cfg!(windows) {
+        "bin/mock_agent_plugin.exe".to_string()
+    } else {
+        "bin/mock_agent_plugin".to_string()
+    }
+}
 
-    let mut agents_map = toml::Table::new();
-    agents_map.insert("mock-acp".to_string(), toml::Value::Table(agent_table));
+fn build_mock_plugin_zip(id: &str, version: &str) -> Vec<u8> {
+    let manifest = PluginManifest {
+        protocol_version: PLUGIN_PROTOCOL_VERSION,
+        id: id.to_string(),
+        name: format!("E2E Mock Plugin {id}"),
+        description: "Full-capability mock plugin for live E2E tests".to_string(),
+        version: version.to_string(),
+        scheduler_compatibility: ">=0.2.0, <1.0.0".to_string(),
+        hosting: HostingSpec {
+            resident: true,
+            start: StartPolicy::Lazy,
+            restart: RestartPolicy::OnFailure,
+            stop_timeout_ms: 2_000,
+        },
+        binaries: vec![BinarySpec {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            path: current_target_binary_rel(),
+        }],
+        capabilities: PluginCapabilities {
+            resume: true,
+            multimodal_image: true,
+            steering: true,
+            elicitation: true,
+            config_options: true,
+            commands: true,
+            plan: true,
+            usage: true,
+        },
+        config_schema: None,
+    };
 
-    let mut root = toml::Table::new();
-    root.insert("agents".to_string(), toml::Value::Table(agents_map));
+    let bin_bytes = std::fs::read(PathBuf::from(env!("CARGO_BIN_EXE_mock_agent_plugin")))
+        .expect("read compiled mock_agent_plugin binary");
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+        let exec_opts = SimpleFileOptions::default().unix_permissions(0o755);
 
-    let rendered = toml::to_string(&root).expect("serialize temporary agents.toml");
-    std::fs::write(path, rendered).expect("write temporary agents.toml");
+        zip.start_file("manifest.json", file_opts).unwrap();
+        zip.write_all(&serde_json::to_vec_pretty(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("config.json", file_opts).unwrap();
+        zip.write_all(b"{}").unwrap();
+        zip.start_file(current_target_binary_rel(), exec_opts)
+            .unwrap();
+        zip.write_all(&bin_bytes).unwrap();
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
 }
 
 async fn read_http_head(reader: &mut BufReader<TcpStream>) -> (u16, String, Option<usize>, bool) {
@@ -83,9 +139,7 @@ async fn read_http_head(reader: &mut BufReader<TcpStream>) -> (u16, String, Opti
             let value_trimmed = value.trim();
             match name_lower.as_str() {
                 "content-type" => content_type = value_trimmed.to_string(),
-                "content-length" => {
-                    content_length = value_trimmed.parse::<usize>().ok();
-                }
+                "content-length" => content_length = value_trimmed.parse::<usize>().ok(),
                 "transfer-encoding" if value_trimmed.to_ascii_lowercase().contains("chunked") => {
                     is_chunked = true;
                 }
@@ -117,10 +171,7 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Vec<u8> {
             break;
         }
         let mut chunk = vec![0u8; len];
-        reader
-            .read_exact(&mut chunk)
-            .await
-            .expect("read chunk data");
+        reader.read_exact(&mut chunk).await.expect("read chunk");
         body.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         reader
@@ -131,12 +182,13 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Vec<u8> {
     body
 }
 
-async fn http_request(
+async fn http_raw_request(
     addr: SocketAddr,
     method: &str,
     path: &str,
     token: Option<&str>,
-    json_body: Option<&Value>,
+    content_type: Option<&str>,
+    body_bytes: Option<&[u8]>,
 ) -> HttpResponse {
     let mut stream = TcpStream::connect(addr)
         .await
@@ -146,28 +198,25 @@ async fn http_request(
     if let Some(tok) = token {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
-    let body_bytes = json_body.map(|val| {
-        let bytes = serde_json::to_vec(val).expect("serialize request JSON");
-        req.push_str("Content-Type: application/json\r\n");
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(bytes) = body_bytes {
         req.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
-        bytes
-    });
+    }
     req.push_str("\r\n");
 
     stream
         .write_all(req.as_bytes())
         .await
-        .expect("write HTTP request headers");
+        .expect("write HTTP headers");
     if let Some(bytes) = body_bytes {
-        stream
-            .write_all(&bytes)
-            .await
-            .expect("write HTTP request body");
+        stream.write_all(bytes).await.expect("write HTTP body");
     }
     stream.flush().await.expect("flush HTTP request");
 
     let mut reader = BufReader::new(stream);
-    let (status, content_type, content_length, is_chunked) = read_http_head(&mut reader).await;
+    let (status, resp_ct, content_length, is_chunked) = read_http_head(&mut reader).await;
 
     let body = if is_chunked {
         read_chunked_body(&mut reader).await
@@ -175,21 +224,21 @@ async fn http_request(
         let mut buf = vec![0u8; len];
         tokio::time::timeout(E2E_TIMEOUT, reader.read_exact(&mut buf))
             .await
-            .expect("timed out reading HTTP response body")
-            .expect("failed reading HTTP response body");
+            .expect("timed out reading HTTP body")
+            .expect("failed reading HTTP body");
         buf
     } else {
         let mut buf = Vec::new();
         tokio::time::timeout(E2E_TIMEOUT, reader.read_to_end(&mut buf))
             .await
-            .expect("timed out reading HTTP response until EOF")
-            .expect("failed reading HTTP response until EOF");
+            .expect("timed out reading HTTP EOF")
+            .expect("failed reading HTTP EOF");
         buf
     };
 
     HttpResponse {
         status,
-        content_type,
+        content_type: resp_ct,
         body,
     }
 }
@@ -201,10 +250,19 @@ async fn http_json(
     token: Option<&str>,
     json_body: Option<&Value>,
 ) -> (u16, Value) {
-    let resp = http_request(addr, method, path, token, json_body).await;
+    let encoded = json_body.map(|v| serde_json::to_vec(v).expect("serialize JSON"));
+    let resp = http_raw_request(
+        addr,
+        method,
+        path,
+        token,
+        encoded.as_ref().map(|_| "application/json"),
+        encoded.as_deref(),
+    )
+    .await;
     let body_json: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
         panic!(
-            "invalid JSON response from {method} {path} (status={}, content_type={}): {e}\n{}",
+            "invalid JSON response from {method} {path} (status={}, ct={}): {e}\n{}",
             resp.status,
             resp.content_type,
             String::from_utf8_lossy(&resp.body)
@@ -229,15 +287,12 @@ impl SseClient {
             req.push_str(&format!("{name}: {value}\r\n"));
         }
         req.push_str("\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .expect("write SSE HTTP request");
-        stream.flush().await.expect("flush SSE HTTP request");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
 
         let mut reader = BufReader::new(stream);
         let (status, content_type, _, is_chunked) = read_http_head(&mut reader).await;
-        assert_eq!(status, 200, "unexpected SSE HTTP status for {path}");
+        assert_eq!(status, 200, "unexpected SSE status for {path}");
         assert!(
             content_type.starts_with("text/event-stream"),
             "unexpected SSE content-type: {content_type}"
@@ -269,7 +324,7 @@ impl SseClient {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for expected SSE frames (received {} frames so far)",
+                "timed out waiting for SSE frames (received {} so far)",
                 frames.len()
             );
 
@@ -289,10 +344,7 @@ impl SseClient {
                     break;
                 }
                 let mut raw = vec![0u8; len];
-                self.reader
-                    .read_exact(&mut raw)
-                    .await
-                    .expect("read SSE chunk payload");
+                self.reader.read_exact(&mut raw).await.unwrap();
                 let mut crlf = [0u8; 2];
                 let _ = self.reader.read_exact(&mut crlf).await;
                 raw
@@ -335,7 +387,6 @@ fn parse_sse_frame(raw: &str) -> Option<SseFrame> {
     let mut id = None;
     let mut event = None;
     let mut data_lines = Vec::new();
-
     for line in raw.lines() {
         if line.is_empty() || line.starts_with(':') {
             continue;
@@ -348,13 +399,11 @@ fn parse_sse_frame(raw: &str) -> Option<SseFrame> {
             data_lines.push(val.trim_start().to_string());
         }
     }
-
     if data_lines.is_empty() {
         return None;
     }
-
     let data: Value = serde_json::from_str(&data_lines.join("\n"))
-        .unwrap_or_else(|e| panic!("invalid JSON in SSE frame ({e}): {}", data_lines.join("\n")));
+        .unwrap_or_else(|e| panic!("invalid SSE JSON ({e}): {}", data_lines.join("\n")));
     Some(SseFrame { id, event, data })
 }
 
@@ -385,61 +434,90 @@ where
 }
 
 #[tokio::test]
-async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
-    let data_dir = tempdir().expect("create temporary data_dir");
-    let workspace_dir = tempdir().expect("create temporary workspace cwd");
-    let agents_toml_path = data_dir.path().join("test-agents.toml");
-    write_mock_agents_toml(&agents_toml_path, env!("CARGO_BIN_EXE_mock_acp_agent"));
-
+async fn e2e_plugin_scheduler_full_lifecycle_over_real_tcp() {
+    let data_dir = tempdir().expect("create temp data_dir");
+    let workspace_dir = tempdir().expect("create temp workspace");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind real TCP listener");
-    let addr = listener.local_addr().expect("read bound address");
+    let addr = listener.local_addr().expect("read bound addr");
 
     let config = ServerConfig {
         host: "127.0.0.1".to_string(),
         port: addr.port(),
         data_dir: data_dir.path().to_path_buf(),
-        instance_suffix: Some("e2e-verify".to_string()),
+        instance_suffix: Some("e2e-plugin".to_string()),
         api_key: None,
         max_concurrent_sessions: 4,
         default_idle_ttl_secs: 300,
         default_permission_timeout_secs: 30,
-        agents_file: Some(agents_toml_path.clone()),
+        default_elicitation_timeout_secs: 30,
+        ..ServerConfig::default()
     };
 
-    let registry = AgentRegistry::load(Some(&config.data_dir), Some(&agents_toml_path))
-        .expect("load agent registry with temporary agents.toml");
     let auth = AuthConfig::load_or_init(
         &config.data_dir,
         config.port,
-        config.instance_suffix.clone(),
+        config.port_override,
         config.api_key.as_deref(),
     )
-    .expect("initialize AuthConfig");
+    .expect("init AuthConfig");
+    let api_key = auth.api_key().to_string();
 
-    let profile_path = config.data_dir.join("service-profile.json");
-    assert!(
-        profile_path.is_file(),
-        "service-profile.json should be created"
-    );
-    let profile_json: Value = serde_json::from_str(
-        &std::fs::read_to_string(&profile_path).expect("read service-profile.json"),
+    let store = Store::open(config.data_dir.join("scheduler.db")).expect("open SQLite store");
+    let attachments =
+        AttachmentStore::from_data_dir_with_limit(&config.data_dir, config.max_attachment_bytes);
+    let host_version = env!("CARGO_PKG_VERSION").to_string();
+    let plugin_host = PluginHost::new(
+        config.data_dir.clone(),
+        host_version.clone(),
+        Duration::from_secs(config.plugin_heartbeat_interval_secs),
+        Duration::from_secs(config.plugin_heartbeat_timeout_secs),
     )
-    .expect("parse service-profile.json");
-    let api_key = profile_json["api_key"]
-        .as_str()
-        .expect("api_key string in service-profile.json")
-        .to_string();
-    assert_eq!(api_key, auth.api_key());
+    .expect("create PluginHost");
+    let driver = Arc::new(PluginAgentDriver::new(plugin_host.clone()));
+    let manager = SessionManager::new(
+        config.clone(),
+        plugin_host.clone(),
+        attachments,
+        store,
+        driver,
+    )
+    .expect("create SessionManager");
 
-    let store = Store::open(config.data_dir.join("scheduler.db")).expect("open SQLite WAL store");
-    let manager = SessionManager::new(config.clone(), registry, store, Arc::new(AcpDriver))
-        .expect("create SessionManager with AcpDriver");
+    let drain_manager = manager.clone();
+    let drain_hook: DrainSessionsHook = Arc::new(move |plugin_id: String| {
+        let mgr = drain_manager.clone();
+        Box::pin(async move {
+            mgr.drain_sessions_for_plugin(&plugin_id)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        })
+    });
+    let store_client = StoreIndexClient::new(
+        config.plugin_store_index_url.clone(),
+        config.plugin_store_allowed_hosts.clone(),
+    );
+    let hooks = Arc::new(HostLifecycleHooks::new(
+        plugin_host.clone(),
+        Some(drain_hook),
+    ));
+    let lifecycle = Arc::new(PluginLifecycleManager::new(
+        config.data_dir.clone(),
+        host_version,
+        store_client,
+        hooks,
+    ));
 
-    let state = Arc::new(AppState::new(config, auth, manager.clone()));
+    let state = Arc::new(AppState::new(
+        config,
+        auth,
+        manager.clone(),
+        plugin_host.clone(),
+        lifecycle,
+    ));
     let app = build_router(Arc::clone(&state));
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -449,45 +527,70 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
             .await
     });
 
-    // 1. /health is public (200); /v1/agents requires Bearer token (401 -> 200 with mock-acp).
+    // 1. Public /health & authenticated /v1/plugins import
     let (status, health) = http_json(addr, "GET", "/health", None, None).await;
     assert_eq!(status, 200);
     assert_eq!(health["status"], "ok");
-    assert_eq!(health["instance_suffix"], "e2e-verify");
-    assert_eq!(health["active_sessions"], 0);
+    assert_eq!(health["instance_suffix"], "e2e-plugin");
 
-    let (status, unauth) = http_json(addr, "GET", "/v1/agents", None, None).await;
+    let (status, unauth) = http_json(addr, "GET", "/v1/plugins", None, None).await;
     assert_eq!(status, 401);
     assert_eq!(unauth["error"]["code"], "unauthorized");
 
-    let (status, agents_body) = http_json(addr, "GET", "/v1/agents", Some(&api_key), None).await;
-    assert_eq!(status, 200);
-    let mock_agent = agents_body["agents"]
-        .as_array()
-        .expect("agents array")
-        .iter()
-        .find(|item| item["id"] == "mock-acp")
-        .expect("mock-acp must appear in /v1/agents");
-    assert_eq!(mock_agent["available"], true);
+    let zip_bytes = build_mock_plugin_zip("mock-e2e", "0.1.0");
+    let import_resp = http_raw_request(
+        addr,
+        "POST",
+        "/v1/plugins/import",
+        Some(&api_key),
+        Some("application/zip"),
+        Some(&zip_bytes),
+    )
+    .await;
+    assert_eq!(
+        import_resp.status,
+        200,
+        "import failed: {}",
+        String::from_utf8_lossy(&import_resp.body)
+    );
+    let imported: Value = serde_json::from_slice(&import_resp.body).unwrap();
+    assert_eq!(imported["plugin"]["id"], "mock-e2e");
+    assert_eq!(imported["plugin"]["health"]["status"], "ready");
 
-    // 2. Create session with mock-acp and poll until idle.
+    // Probe options on imported plugin
+    let (status, probed) = http_json(
+        addr,
+        "GET",
+        "/v1/plugins/mock-e2e?probe_options=true",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        probed["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "model")
+    );
+
+    // 2. Create session with mock-e2e and wait until idle
     let (status, created) = http_json(
         addr,
         "POST",
         "/v1/sessions",
         Some(&api_key),
         Some(&json!({
-            "agent": "mock-acp",
+            "plugin_id": "mock-e2e",
             "cwd": workspace_dir.path(),
-            "name": "e2e-real-acp"
+            "options": { "model": "mock-fast" },
+            "permission_policy": "manual"
         })),
     )
     .await;
     assert_eq!(status, 201);
-    let session_id = created["record"]["id"]
-        .as_str()
-        .expect("created session id")
-        .to_string();
+    let session_id = created["record"]["id"].as_str().unwrap().to_string();
 
     let idle_detail = poll_session_until(addr, &api_key, &session_id, "initial idle", |d| {
         d["record"]["state"] == "idle"
@@ -496,7 +599,7 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     let seq_before_turn1 = idle_detail["snapshot"]["last_seq"].as_u64().unwrap();
     assert!(seq_before_turn1 >= 1);
 
-    // 3. Connect SSE stream, send [plan] [tools] prompt, verify snapshot and replay.
+    // 3. Multimodal text + inline PNG + resource prompt with live SSE streaming
     let auth_header = format!("Bearer {api_key}");
     let sse_stream = SseClient::connect(
         addr,
@@ -513,73 +616,81 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
             .await
     });
 
+    let png_bytes = b"\x89PNG\r\n\x1a\nmock-e2e-image-payload";
     let (status, prompt1) = http_json(
         addr,
         "POST",
         &format!("/v1/sessions/{session_id}/prompts"),
         Some(&api_key),
-        Some(&json!({ "prompt": "[plan] [tools]" })),
+        Some(&json!({
+            "blocks": [
+                { "type": "text", "text": "inspect screenshot" },
+                {
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data_base64": BASE64.encode(png_bytes),
+                    "filename": "screen.png"
+                },
+                { "type": "resource", "uri": "file:///README.md", "mime_type": "text/markdown" }
+            ]
+        })),
     )
     .await;
     assert_eq!(status, 202);
     assert_eq!(prompt1["turn"], 1);
 
-    let sse_frames = sse_handle.await.expect("join SSE reader task");
+    let sse_frames = sse_handle.await.expect("join SSE task");
     let sse_types: Vec<&str> = sse_frames
         .iter()
         .filter_map(|f| f.event.as_deref())
         .collect();
-    for expected_type in [
+    for expected in [
+        "prompt.received",
         "turn.started",
+        "thought.delta",
         "plan",
         "tool.started",
+        "tool.updated",
         "tool.finished",
         "message.delta",
+        "usage",
         "turn.finished",
     ] {
         assert!(
-            sse_types.contains(&expected_type),
-            "SSE stream missing {expected_type}; got {sse_types:?}"
+            sse_types.contains(&expected),
+            "SSE missing {expected}; got {sse_types:?}"
         );
     }
 
-    let mut prev_sse_seq = seq_before_turn1;
+    let mut prev_seq = seq_before_turn1;
     for frame in &sse_frames {
-        let seq = frame.data["seq"].as_u64().expect("event seq in SSE frame");
-        assert!(
-            seq > prev_sse_seq,
-            "SSE seq must strictly increase (prev={prev_sse_seq}, cur={seq})"
-        );
+        let seq = frame.data["seq"].as_u64().unwrap();
+        assert!(seq > prev_seq, "SSE seq must increase strictly");
         assert_eq!(frame.id.as_deref(), Some(seq.to_string().as_str()));
-        prev_sse_seq = seq;
+        prev_seq = seq;
     }
 
     let after_turn1 = poll_session_until(addr, &api_key, &session_id, "turn 1 idle", |d| {
-        d["record"]["state"] == "idle"
-            && d["snapshot"]["last_seq"].as_u64().unwrap() >= prev_sse_seq
+        d["record"]["state"] == "idle" && d["snapshot"]["last_seq"].as_u64().unwrap() >= prev_seq
     })
     .await;
+    let preview = after_turn1["snapshot"]["assistant_text_preview"]
+        .as_str()
+        .unwrap_or("");
     assert!(
-        after_turn1["snapshot"]["assistant_chars"]
-            .as_u64()
-            .unwrap_or(0)
-            > 0
+        preview.contains(&format!(
+            "images=1 mimes=image/png bytes={}",
+            png_bytes.len()
+        )),
+        "unexpected preview: {preview}"
     );
     assert!(
-        after_turn1["snapshot"]["assistant_text_preview"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Inspected Cargo.toml successfully.")
-    );
-    assert_eq!(
-        after_turn1["snapshot"]["plan"]
-            .as_array()
-            .expect("plan array")
-            .len(),
-        2
+        preview.contains("resources=file:///README.md"),
+        "unexpected preview: {preview}"
     );
 
-    let (status, full_events_body) = http_json(
+    // Verify stored attachment_id & reuse via image_attachment
+    let (_, all_ev_body) = http_json(
         addr,
         "GET",
         &format!("/v1/sessions/{session_id}/events?after_seq=0"),
@@ -587,32 +698,20 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
         None,
     )
     .await;
-    assert_eq!(status, 200);
-    let all_events = full_events_body["events"].as_array().expect("events array");
-    assert!(!all_events.is_empty());
-    for (idx, ev) in all_events.iter().enumerate() {
-        assert_eq!(
-            ev["seq"].as_u64(),
-            Some((idx + 1) as u64),
-            "events must be consecutive without gaps or duplicates"
-        );
-    }
+    let all_events = all_ev_body["events"].as_array().unwrap();
+    let prompt_ev = all_events
+        .iter()
+        .find(|e| e["type"] == "prompt.received")
+        .unwrap();
+    let att_id = prompt_ev["blocks"][1]["attachment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(att_id.len(), 64);
 
+    // Verify SSE resume via Last-Event-ID has zero gaps or duplicates
     let mid_seq = (all_events.len() / 2) as u64;
-    let (status, replay_body) = http_json(
-        addr,
-        "GET",
-        &format!("/v1/sessions/{session_id}/events?after_seq={mid_seq}"),
-        Some(&api_key),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let replayed = replay_body["events"].as_array().expect("replayed events");
-    assert_eq!(replayed, &all_events[mid_seq as usize..]);
-
-    // Also verify SSE resume via Last-Event-ID has no gaps or duplicates.
-    let expected_tail_len = all_events.len() - mid_seq as usize;
+    let expected_tail = all_events.len() - mid_seq as usize;
     let sse_resume = SseClient::connect(
         addr,
         &format!("/v1/sessions/{session_id}/stream"),
@@ -623,7 +722,7 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     )
     .await;
     let resumed_frames = sse_resume
-        .read_until(|_, acc| acc.len() + 1 >= expected_tail_len, E2E_TIMEOUT)
+        .read_until(|_, acc| acc.len() + 1 >= expected_tail, E2E_TIMEOUT)
         .await;
     let resumed_seqs: Vec<u64> = resumed_frames
         .iter()
@@ -632,141 +731,184 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     let expected_seqs: Vec<u64> = (mid_seq + 1..=all_events.len() as u64).collect();
     assert_eq!(resumed_seqs, expected_seqs);
 
-    // 4. [permission] prompt -> waiting_permission -> allow -> idle.
-    let seq_before_perm = all_events.last().unwrap()["seq"].as_u64().unwrap();
-    let (status, prompt2) = http_json(
+    // 4. SLOW_STEER mid-turn steer
+    let seq_before_steer = all_events.last().unwrap()["seq"].as_u64().unwrap();
+    let (status, prompt_steer) = http_json(
         addr,
         "POST",
         &format!("/v1/sessions/{session_id}/prompts"),
         Some(&api_key),
-        Some(&json!({ "prompt": "[permission]" })),
+        Some(&json!({ "text": "SLOW_STEER" })),
     )
     .await;
     assert_eq!(status, 202);
-    assert_eq!(prompt2["turn"], 2);
+    let steer_turn = prompt_steer["turn"].as_u64().unwrap();
 
-    let waiting = poll_session_until(
+    poll_session_until(
         addr,
         &api_key,
         &session_id,
-        "waiting_permission with pending request",
+        "running SLOW_STEER after slow-start",
         |d| {
-            d["record"]["state"] == "waiting_permission"
-                && !d["snapshot"]["pending_permissions"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
+            d["record"]["state"] == "running"
+                && d["snapshot"]["assistant_text_preview"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("slow-start:")
         },
     )
     .await;
-    let req_id = waiting["snapshot"]["pending_permissions"][0]["request_id"]
+
+    let (status, steer_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/steer"),
+        Some(&api_key),
+        Some(&json!({ "text": "prioritize unit tests" })),
+    )
+    .await;
+    assert_eq!(status, 200, "steer failed: {steer_resp}");
+    assert_eq!(steer_resp["turn"], steer_turn);
+    assert_eq!(steer_resp["outcome"], "injected");
+
+    let after_steer = poll_session_until(addr, &api_key, &session_id, "idle after steer", |d| {
+        d["record"]["state"] == "idle"
+    })
+    .await;
+    assert!(
+        after_steer["snapshot"]["assistant_text_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("steered(injected):prioritize unit tests")
+    );
+    let (_, steer_evs) = http_json(
+        addr,
+        "GET",
+        &format!("/v1/sessions/{session_id}/events?after_seq={seq_before_steer}"),
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert!(
+        steer_evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "steer.applied" && e["outcome"] == "injected")
+    );
+
+    // 5. ASK_PERMISSION manual approval
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/prompts"),
+        Some(&api_key),
+        Some(&json!({ "text": "ASK_PERMISSION" })),
+    )
+    .await;
+    assert_eq!(status, 202);
+
+    let waiting_perm = poll_session_until(addr, &api_key, &session_id, "waiting_permission", |d| {
+        d["record"]["state"] == "waiting_permission"
+            && !d["snapshot"]["pending_permissions"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+    })
+    .await;
+    let perm_req_id = waiting_perm["snapshot"]["pending_permissions"][0]["request_id"]
         .as_str()
-        .expect("pending permission request_id")
+        .unwrap()
         .to_string();
 
     let (status, perm_resp) = http_json(
         addr,
         "POST",
-        &format!("/v1/sessions/{session_id}/permissions/{req_id}"),
+        &format!("/v1/sessions/{session_id}/permissions/{perm_req_id}"),
         Some(&api_key),
-        Some(&json!({ "decision": "allow" })),
+        Some(&json!({ "allow": true, "option_id": "allow_once" })),
     )
     .await;
     assert_eq!(status, 200);
     assert_eq!(perm_resp["answered"], true);
-    assert_eq!(perm_resp["request_id"], req_id);
 
-    let after_perm =
-        poll_session_until(addr, &api_key, &session_id, "idle after permission", |d| {
-            d["record"]["state"] == "idle"
-        })
-        .await;
-    assert!(
-        after_perm["snapshot"]["pending_permissions"]
-            .as_array()
-            .expect("pending_permissions array")
-            .is_empty()
-    );
-
-    let (status, perm_events_body) = http_json(
-        addr,
-        "GET",
-        &format!("/v1/sessions/{session_id}/events?after_seq={seq_before_perm}"),
-        Some(&api_key),
-        None,
-    )
+    let after_perm = poll_session_until(addr, &api_key, &session_id, "idle after perm", |d| {
+        d["record"]["state"] == "idle"
+    })
     .await;
-    assert_eq!(status, 200);
-    let perm_events = perm_events_body["events"].as_array().unwrap();
     assert!(
-        perm_events
-            .iter()
-            .any(|e| e["type"] == "permission.answered" && e["allow"] == true),
-        "expected permission.answered(allow=true) in {perm_events:?}"
-    );
-    assert!(
-        perm_events
-            .iter()
-            .any(|e| e["type"] == "turn.finished" && e["stop_reason"] == "end_turn"),
-        "expected turn.finished(end_turn) after permission approval in {perm_events:?}"
+        after_perm["snapshot"]["assistant_text_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("permission=allowed(option=allow_once)")
     );
 
-    // 5. [slow] prompt -> running -> cancel -> turn.finished(cancelled) -> idle.
-    let seq_before_slow = after_perm["snapshot"]["last_seq"].as_u64().unwrap();
-    let (status, prompt3) = http_json(
+    // 6. ASK_FORM elicitation validation error + valid submission
+    let (status, _) = http_json(
         addr,
         "POST",
         &format!("/v1/sessions/{session_id}/prompts"),
         Some(&api_key),
-        Some(&json!({ "prompt": "[slow]" })),
+        Some(&json!({ "text": "ASK_FORM" })),
     )
     .await;
     assert_eq!(status, 202);
-    assert_eq!(prompt3["turn"], 3);
 
-    poll_session_until(addr, &api_key, &session_id, "running slow prompt", |d| {
-        d["record"]["state"] == "running"
+    let waiting_form = poll_session_until(addr, &api_key, &session_id, "waiting_input", |d| {
+        d["record"]["state"] == "waiting_input"
+            && d["snapshot"]["pending_elicitation"]["request_id"].is_string()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let elic_req_id = waiting_form["snapshot"]["pending_elicitation"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
-    let (status, cancel_resp) = http_json(
+    // Missing required field `project_name` -> 400 invalid_input
+    let (status, invalid_form) = http_json(
         addr,
         "POST",
-        &format!("/v1/sessions/{session_id}/cancel"),
+        &format!("/v1/sessions/{session_id}/elicitations/{elic_req_id}"),
         Some(&api_key),
-        None,
+        Some(&json!({ "status": "submitted", "answers": { "env": "prod" } })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(invalid_form["error"]["code"], "invalid_input");
+
+    // Valid form submission -> 200
+    let (status, ok_form) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/elicitations/{elic_req_id}"),
+        Some(&api_key),
+        Some(&json!({
+            "status": "submitted",
+            "answers": { "project_name": "eucli", "env": "prod", "confirm": true }
+        })),
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(cancel_resp["cancelled"], true);
+    assert_eq!(
+        ok_form,
+        json!({ "answered": true, "request_id": elic_req_id, "status": "submitted" })
+    );
 
-    poll_session_until(addr, &api_key, &session_id, "idle after cancel", |d| {
+    let after_form = poll_session_until(addr, &api_key, &session_id, "idle after form", |d| {
         d["record"]["state"] == "idle"
     })
     .await;
-
-    let (status, slow_events_body) = http_json(
-        addr,
-        "GET",
-        &format!("/v1/sessions/{session_id}/events?after_seq={seq_before_slow}"),
-        Some(&api_key),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let slow_events = slow_events_body["events"].as_array().unwrap();
     assert!(
-        slow_events
-            .iter()
-            .any(|e| e["type"] == "turn.finished" && e["stop_reason"] == "cancelled"),
-        "expected turn.finished(cancelled) in {slow_events:?}"
+        after_form["snapshot"]["assistant_text_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("form=submitted:")
     );
 
-    // 6. DELETE stops session (-> stopped); DELETE?purge=true removes it (-> 404).
+    // 7. Stop session -> POST /v1/sessions/{id}/resume -> continue turn with reused attachment
     let (status, stop_resp) = http_json(
         addr,
         "DELETE",
-        &format!("/v1/sessions/{session_id}"),
+        &format!("/v1/sessions/{session_id}?purge=false"),
         Some(&api_key),
         None,
     )
@@ -774,22 +916,62 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     assert_eq!(status, 200);
     assert_eq!(stop_resp, json!({ "stopped": true, "purged": false }));
 
-    let (status, stopped_detail) = http_json(
+    let (status, health_stopped) = http_json(addr, "GET", "/health", None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(health_stopped["active_sessions"], 0);
+
+    let (status, resumed_resp) = http_json(
         addr,
-        "GET",
-        &format!("/v1/sessions/{session_id}"),
+        "POST",
+        &format!("/v1/sessions/{session_id}/resume"),
         Some(&api_key),
-        None,
+        Some(&json!({ "options": { "effort": "high" } })),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(stopped_detail["record"]["state"], "stopped");
-    assert_eq!(stopped_detail["snapshot"]["state"], "stopped");
+    assert_eq!(status, 200, "resume failed: {resumed_resp}");
+    assert_eq!(resumed_resp["record"]["options"]["effort"], "high");
 
-    let (status, health_after_stop) = http_json(addr, "GET", "/health", None, None).await;
-    assert_eq!(status, 200);
-    assert_eq!(health_after_stop["active_sessions"], 0);
+    let resumed_idle = poll_session_until(addr, &api_key, &session_id, "resumed idle", |d| {
+        d["record"]["state"] == "idle" && d["record"]["resume_count"] == 1
+    })
+    .await;
+    let seq_after_resume = resumed_idle["snapshot"]["last_seq"].as_u64().unwrap();
 
+    let (status, post_resume_prompt) = http_json(
+        addr,
+        "POST",
+        &format!("/v1/sessions/{session_id}/prompts"),
+        Some(&api_key),
+        Some(&json!({
+            "blocks": [
+                { "type": "text", "text": "after resume check" },
+                { "type": "image_attachment", "attachment_id": att_id }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, 202);
+    assert!(post_resume_prompt["turn"].as_u64().unwrap() >= 5);
+
+    let after_resume_turn = poll_session_until(
+        addr,
+        &api_key,
+        &session_id,
+        "idle after post-resume turn",
+        |d| {
+            d["record"]["state"] == "idle"
+                && d["snapshot"]["last_seq"].as_u64().unwrap() > seq_after_resume + 2
+        },
+    )
+    .await;
+    assert!(
+        after_resume_turn["snapshot"]["assistant_text_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("echo: after resume check")
+    );
+
+    // 8. Delete & purge session + uninstall plugin + graceful shutdown
     let (status, purge_resp) = http_json(
         addr,
         "DELETE",
@@ -812,22 +994,37 @@ async fn e2e_acp_scheduler_full_lifecycle_over_real_tcp() {
     assert_eq!(status, 404);
     assert_eq!(missing_resp["error"]["code"], "not_found");
 
-    // 7. Graceful shutdown and clean handle release (Windows temp dirs & SQLite locks).
+    let (status, uninstall_resp) = http_json(
+        addr,
+        "DELETE",
+        "/v1/plugins/mock-e2e?purge_data=true",
+        Some(&api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        uninstall_resp,
+        json!({ "removed": true, "plugin_id": "mock-e2e", "purged_data": true })
+    );
+
     let _ = shutdown_tx.send(());
     let serve_res = tokio::time::timeout(E2E_TIMEOUT, server_task)
         .await
-        .expect("timed out waiting for HTTP server graceful shutdown")
-        .expect("HTTP server task panicked");
+        .expect("timed out waiting for HTTP server shutdown")
+        .expect("HTTP server panicked");
     serve_res.expect("HTTP server exited with error");
 
     manager.shutdown().await;
+    plugin_host.shutdown_all().await;
     drop(state);
     drop(manager);
+    drop(plugin_host);
 
     data_dir
         .close()
-        .expect("temporary data_dir should close cleanly after SQLite and process shutdown");
+        .expect("temp data_dir should close cleanly on Windows");
     workspace_dir
         .close()
-        .expect("temporary workspace_dir should close cleanly");
+        .expect("temp workspace_dir should close cleanly");
 }

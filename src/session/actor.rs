@@ -1,47 +1,96 @@
-//! Internal actor runtime driving session state transitions and SQLite event emission.
-
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::driver::{DriverCommand, DriverError, DriverSignal, PermissionDecision};
-use crate::event::{Event, EventBody, ProgressSnapshot, SessionState};
+use crate::driver::{
+    DriverCommand, DriverContentBlock, DriverError, DriverSignal, PermissionDecision,
+};
+use crate::event::{
+    ElicitationSubmission, Event, EventBody, OptionDescriptor, PendingElicitationInfo,
+    PendingPermissionInfo, ProgressSnapshot, SessionState, SteerOutcome, StoredContentBlock,
+};
 use crate::store::{SessionRecord, Store};
 
-use super::{PromptEnqueueResult, SessionDetail, SessionError};
+use super::subscription::hydrate_resumed_state;
+use super::{PromptEnqueueResult, SessionDetail, SessionError, SteerResult, summarize_blocks_text};
+
+const DRIVER_EXIT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+const IDLE_TIMER_DISARMED_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+
+type DriverRpcReply<T> =
+    oneshot::Sender<Result<oneshot::Receiver<Result<T, DriverError>>, SessionError>>;
+type SteerDriverOutcome = (SteerOutcome, Option<String>);
+type PendingSteerFuture = Pin<Box<dyn Future<Output = CompletedSteer> + Send>>;
+
+#[derive(Debug)]
+pub(super) struct ContentBlocks {
+    pub stored: Vec<StoredContentBlock>,
+    pub driver: Vec<DriverContentBlock>,
+}
+
+impl ContentBlocks {
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() || self.driver.is_empty()
+    }
+}
 
 #[derive(Debug)]
 struct QueuedPrompt {
     turn: u64,
     text: String,
+    blocks: ContentBlocks,
+}
+
+struct PreparedSteer {
+    turn: u64,
+    text: String,
+    stored: Vec<StoredContentBlock>,
+    rx: oneshot::Receiver<Result<SteerDriverOutcome, DriverError>>,
+}
+
+struct CompletedSteer {
+    turn: u64,
+    text: String,
+    stored: Vec<StoredContentBlock>,
+    result: Result<SteerDriverOutcome, DriverError>,
+    reply: oneshot::Sender<Result<SteerResult, SessionError>>,
+}
+
+enum ActorLifecycle {
+    Starting {
+        resume: bool,
+    },
+    Active,
+    Stopping {
+        reason: String,
+        closing_replies: Vec<oneshot::Sender<Result<(), SessionError>>>,
+    },
+    Terminated,
 }
 
 pub(super) enum ActorCommand {
-    GetDetail {
-        reply: oneshot::Sender<SessionDetail>,
-    },
-    Prompt {
-        text: String,
-        allow_queue: bool,
-        reply: oneshot::Sender<Result<PromptEnqueueResult, SessionError>>,
-    },
-    Cancel {
-        reply: oneshot::Sender<Result<(), SessionError>>,
-    },
-    AnswerPermission {
-        request_id: String,
-        decision: PermissionDecision,
-        reply: oneshot::Sender<Result<oneshot::Receiver<Result<(), DriverError>>, SessionError>>,
-    },
-    Stop {
-        reason: String,
-        reply: oneshot::Sender<Result<(), SessionError>>,
-    },
-    Subscribe {
-        reply: oneshot::Sender<broadcast::Receiver<Event>>,
-    },
+    GetDetail(oneshot::Sender<SessionDetail>),
+    Prompt(
+        ContentBlocks,
+        bool,
+        oneshot::Sender<Result<PromptEnqueueResult, SessionError>>,
+    ),
+    Steer(
+        ContentBlocks,
+        oneshot::Sender<Result<SteerResult, SessionError>>,
+    ),
+    Cancel(oneshot::Sender<Result<(), SessionError>>),
+    AnswerPermission(String, PermissionDecision, DriverRpcReply<()>),
+    AnswerElicitation(String, ElicitationSubmission, DriverRpcReply<()>),
+    Stop(String, oneshot::Sender<Result<(), SessionError>>),
+    Subscribe(oneshot::Sender<broadcast::Receiver<Event>>),
 }
 
 pub struct SessionActor {
@@ -54,26 +103,29 @@ pub struct SessionActor {
     running_turn: Option<u64>,
     queue: VecDeque<QueuedPrompt>,
     idle_ttl_secs: u64,
-    stop_reason: Option<String>,
-    closing_replies: Vec<oneshot::Sender<Result<(), SessionError>>>,
-    terminated: bool,
-    ready_received: bool,
+    lifecycle: ActorLifecycle,
 }
 
 impl SessionActor {
     pub(super) fn new(
-        record: SessionRecord,
+        mut record: SessionRecord,
+        resume: bool,
         store: Store,
         driver_cmd_tx: mpsc::UnboundedSender<DriverCommand>,
         events_tx: broadcast::Sender<Event>,
         idle_ttl_secs: u64,
     ) -> Self {
-        let mut snapshot = ProgressSnapshot::default();
-        snapshot.state = record.state;
-        snapshot.last_seq = record.last_seq;
-        snapshot.current_turn = record.current_turn;
-        let next_turn = record.current_turn.unwrap_or(0).saturating_add(1);
-        Self {
+        let (snapshot, next_turn) = if resume {
+            hydrate_resumed_state(&store, &mut record)
+        } else {
+            let mut snap = ProgressSnapshot::default();
+            snap.state = record.state;
+            snap.last_seq = record.last_seq;
+            snap.current_turn = record.current_turn;
+            (snap, record.current_turn.unwrap_or(0).saturating_add(1))
+        };
+
+        let actor = Self {
             record,
             snapshot,
             store,
@@ -83,21 +135,88 @@ impl SessionActor {
             running_turn: None,
             queue: VecDeque::new(),
             idle_ttl_secs,
-            stop_reason: None,
-            closing_replies: Vec::new(),
-            terminated: false,
-            ready_received: false,
+            lifecycle: ActorLifecycle::Starting { resume },
+        };
+        if resume {
+            actor.sync_store_state();
         }
+        actor
+    }
+
+    fn is_terminated(&self) -> bool {
+        matches!(self.lifecycle, ActorLifecycle::Terminated)
+    }
+
+    fn is_closed_for_work(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            ActorLifecycle::Stopping { .. } | ActorLifecycle::Terminated
+        ) || self.record.state.is_terminal()
+    }
+
+    fn is_pending_elicitation(&self, request_id: &str) -> bool {
+        self.snapshot
+            .pending_elicitation
+            .as_ref()
+            .is_some_and(|e| e.request_id == request_id)
+    }
+
+    fn ensure_accepting_commands(&self) -> Result<(), SessionError> {
+        if self.is_closed_for_work() {
+            return Err(SessionError::InvalidState(format!(
+                "session '{}' is in state '{}'",
+                self.record.id, self.record.state
+            )));
+        }
+        Ok(())
+    }
+
+    fn set_state(&mut self, state: SessionState) {
+        self.record.state = state;
+        self.snapshot.state = state;
+        self.sync_store_state();
     }
 
     fn is_idle_for_ttl(&self) -> bool {
         self.idle_ttl_secs > 0
+            && matches!(self.lifecycle, ActorLifecycle::Active)
             && self.record.state == SessionState::Idle
             && self.queue.is_empty()
             && self.running_turn.is_none()
             && self.snapshot.pending_permissions.is_empty()
-            && self.stop_reason.is_none()
-            && !self.terminated
+            && self.snapshot.pending_elicitation.is_none()
+    }
+
+    fn resume_if_wait_cleared(&mut self, waiting: SessionState) {
+        let cleared = match waiting {
+            SessionState::WaitingPermission => self.snapshot.pending_permissions.is_empty(),
+            SessionState::WaitingInput => self.snapshot.pending_elicitation.is_none(),
+            _ => false,
+        };
+        if !cleared || self.record.state != waiting {
+            return;
+        }
+        let next = if !self.snapshot.pending_permissions.is_empty() {
+            SessionState::WaitingPermission
+        } else if self.snapshot.pending_elicitation.is_some() {
+            SessionState::WaitingInput
+        } else if self.running_turn.is_some() {
+            SessionState::Running
+        } else {
+            SessionState::Idle
+        };
+        self.set_state(next);
+    }
+
+    fn send_driver_rpc<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, DriverError>>) -> DriverCommand,
+    ) -> Result<oneshot::Receiver<Result<T, DriverError>>, SessionError> {
+        let (tx, rx) = oneshot::channel();
+        self.driver_cmd_tx
+            .send(build(tx))
+            .map_err(|_| SessionError::Driver(DriverError::Closed))?;
+        Ok(rx)
     }
 
     pub(super) async fn run(
@@ -106,10 +225,10 @@ impl SessionActor {
         mut driver_sig_rx: mpsc::UnboundedReceiver<DriverSignal>,
         mut driver_task: tokio::task::JoinHandle<Result<(), DriverError>>,
     ) {
-        let far_future = Instant::now() + Duration::from_secs(365 * 24 * 3600);
-        let idle_sleep = tokio::time::sleep_until(far_future);
+        let idle_sleep = tokio::time::sleep_until(Instant::now() + IDLE_TIMER_DISARMED_DURATION);
         tokio::pin!(idle_sleep);
         let mut idle_armed = false;
+        let mut pending_steers: FuturesUnordered<PendingSteerFuture> = FuturesUnordered::new();
 
         loop {
             let should_arm = self.is_idle_for_ttl();
@@ -123,64 +242,63 @@ impl SessionActor {
             }
 
             tokio::select! {
-                cmd = cmd_rx.recv() => {
-                    self.handle_cmd_recv(cmd);
-                }
-                sig = driver_sig_rx.recv() => {
-                    if self.handle_signal_recv(sig) {
-                        break;
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => self.on_command(cmd, &mut pending_steers),
+                    None => self.begin_stop("all handles dropped".to_string(), None),
+                },
+                sig = driver_sig_rx.recv() => match sig {
+                    Some(sig) => {
+                        self.on_signal(sig);
+                        if self.is_terminated() {
+                            break;
+                        }
                     }
+                    None => break,
+                },
+                Some(completed) = pending_steers.next(), if !pending_steers.is_empty() => {
+                    self.finish_steer(completed);
                 }
                 result = &mut driver_task => {
-                    self.drain_pending_signals(&mut driver_sig_rx);
+                    while let Ok(sig) = driver_sig_rx.try_recv() {
+                        self.on_signal(sig);
+                    }
                     self.finish_from_driver_result(result);
                     break;
                 }
                 () = &mut idle_sleep, if idle_armed => {
                     idle_armed = false;
-                    self.initiate_stop("idle ttl expired".to_string());
+                    self.begin_stop("idle ttl expired".to_string(), None);
                 }
             }
         }
 
-        self.await_driver_shutdown(&mut driver_sig_rx, driver_task)
-            .await;
-        self.drain_remaining_commands(&mut cmd_rx);
-    }
-
-    fn handle_cmd_recv(&mut self, cmd: Option<ActorCommand>) {
-        match cmd {
-            Some(cmd) => self.on_command(cmd),
-            None => {
-                // All SessionHandles dropped; shut down driver if still running.
-                if !self.terminated && self.stop_reason.is_none() {
-                    self.initiate_stop("all handles dropped".to_string());
-                }
-            }
-        }
-    }
-
-    fn handle_signal_recv(&mut self, sig: Option<DriverSignal>) -> bool {
-        match sig {
-            Some(sig) => {
+        if self.is_terminated() {
+            while let Ok(sig) = driver_sig_rx.try_recv() {
                 self.on_signal(sig);
-                self.terminated
             }
-            None => true,
+            if !driver_task.is_finished() {
+                let _ = tokio::time::timeout(DRIVER_EXIT_GRACE_TIMEOUT, &mut driver_task).await;
+            }
+        } else {
+            let result = driver_task.await;
+            while let Ok(sig) = driver_sig_rx.try_recv() {
+                self.on_signal(sig);
+            }
+            self.finish_from_driver_result(result);
         }
-    }
 
-    fn drain_pending_signals(&mut self, driver_sig_rx: &mut mpsc::UnboundedReceiver<DriverSignal>) {
-        while let Ok(sig) = driver_sig_rx.try_recv() {
-            self.on_signal(sig);
+        while let Some(Some(completed)) = pending_steers.next().now_or_never() {
+            self.finish_steer(completed);
         }
+        drop(pending_steers);
+        self.drain_remaining_commands(&mut cmd_rx);
     }
 
     fn finish_from_driver_result(
         &mut self,
         result: Result<Result<(), DriverError>, tokio::task::JoinError>,
     ) {
-        if self.terminated {
+        if self.is_terminated() {
             return;
         }
         let (reason, is_error) = match result {
@@ -191,47 +309,19 @@ impl SessionActor {
         self.finish_session(reason, is_error);
     }
 
-    async fn await_driver_shutdown(
-        &mut self,
-        driver_sig_rx: &mut mpsc::UnboundedReceiver<DriverSignal>,
-        mut driver_task: tokio::task::JoinHandle<Result<(), DriverError>>,
-    ) {
-        // If we broke out on `DriverSignal::Exited`, await driver_task briefly if it hasn't completed.
-        if self.terminated {
-            self.drain_pending_signals(driver_sig_rx);
-            if !driver_task.is_finished() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut driver_task).await;
-            }
-            return;
-        }
-        let result = driver_task.await;
-        self.drain_pending_signals(driver_sig_rx);
-        self.finish_from_driver_result(result);
-    }
-
     fn drain_remaining_commands(&self, cmd_rx: &mut mpsc::UnboundedReceiver<ActorCommand>) {
+        let ended =
+            || SessionError::InvalidState(format!("session '{}' has ended", self.record.id));
         while let Ok(cmd) = cmd_rx.try_recv() {
-            let ended_err =
-                || SessionError::InvalidState(format!("session '{}' has ended", self.record.id));
             match cmd {
-                ActorCommand::GetDetail { reply } => {
-                    let _ = reply.send(self.detail());
-                }
-                ActorCommand::Prompt { reply, .. } => {
-                    let _ = reply.send(Err(ended_err()));
-                }
-                ActorCommand::Cancel { reply } => {
-                    let _ = reply.send(Err(ended_err()));
-                }
-                ActorCommand::AnswerPermission { reply, .. } => {
-                    let _ = reply.send(Err(ended_err()));
-                }
-                ActorCommand::Stop { reply, .. } => {
-                    let _ = reply.send(Ok(()));
-                }
-                ActorCommand::Subscribe { reply } => {
-                    let _ = reply.send(self.events_tx.subscribe());
-                }
+                ActorCommand::GetDetail(reply) => drop(reply.send(self.detail())),
+                ActorCommand::Prompt(_, _, reply) => drop(reply.send(Err(ended()))),
+                ActorCommand::Steer(_, reply) => drop(reply.send(Err(ended()))),
+                ActorCommand::Cancel(reply) => drop(reply.send(Err(ended()))),
+                ActorCommand::AnswerPermission(_, _, reply)
+                | ActorCommand::AnswerElicitation(_, _, reply) => drop(reply.send(Err(ended()))),
+                ActorCommand::Stop(_, reply) => drop(reply.send(Ok(()))),
+                ActorCommand::Subscribe(reply) => drop(reply.send(self.events_tx.subscribe())),
             }
         }
     }
@@ -244,99 +334,59 @@ impl SessionActor {
         }
     }
 
-    fn on_command(&mut self, cmd: ActorCommand) {
+    fn on_command(
+        &mut self,
+        cmd: ActorCommand,
+        pending_steers: &mut FuturesUnordered<PendingSteerFuture>,
+    ) {
         match cmd {
-            ActorCommand::GetDetail { reply } => {
-                let _ = reply.send(self.detail());
+            ActorCommand::GetDetail(reply) => drop(reply.send(self.detail())),
+            ActorCommand::Prompt(blocks, allow_queue, reply) => {
+                drop(reply.send(self.handle_prompt(blocks, allow_queue)));
             }
-            ActorCommand::Prompt {
-                text,
-                allow_queue,
-                reply,
-            } => {
-                let res = self.handle_prompt(text, allow_queue);
-                let _ = reply.send(res);
+            ActorCommand::Steer(blocks, reply) => match self.prepare_steer(blocks) {
+                Ok(p) => pending_steers.push(Box::pin(async move {
+                    CompletedSteer {
+                        turn: p.turn,
+                        text: p.text,
+                        stored: p.stored,
+                        result: p.rx.await.unwrap_or(Err(DriverError::Closed)),
+                        reply,
+                    }
+                })),
+                Err(err) => drop(reply.send(Err(err))),
+            },
+            ActorCommand::Cancel(reply) => drop(reply.send(self.handle_cancel())),
+            ActorCommand::AnswerPermission(id, decision, reply) => {
+                drop(reply.send(self.handle_answer_permission(id, decision)));
             }
-            ActorCommand::Cancel { reply } => {
-                if self.terminated || self.stop_reason.is_some() || self.record.state.is_terminal()
-                {
-                    let _ = reply.send(Err(SessionError::InvalidState(format!(
-                        "session '{}' is in state '{}'",
-                        self.record.id, self.record.state
-                    ))));
-                    return;
-                }
-                self.queue.clear();
-                let _ = self.driver_cmd_tx.send(DriverCommand::Cancel);
-                let _ = reply.send(Ok(()));
+            ActorCommand::AnswerElicitation(id, submission, reply) => {
+                drop(reply.send(self.handle_answer_elicitation(id, submission)));
             }
-            ActorCommand::AnswerPermission {
-                request_id,
-                decision,
-                reply,
-            } => {
-                if self.terminated || self.stop_reason.is_some() || self.record.state.is_terminal()
-                {
-                    let _ = reply.send(Err(SessionError::InvalidState(format!(
-                        "session '{}' is in state '{}'",
-                        self.record.id, self.record.state
-                    ))));
-                    return;
-                }
-                if !self
-                    .snapshot
-                    .pending_permissions
-                    .iter()
-                    .any(|p| p.request_id == request_id)
-                {
-                    let _ = reply.send(Err(SessionError::PermissionNotFound(request_id)));
-                    return;
-                }
-                let (driver_tx, driver_rx) = oneshot::channel();
-                if self
-                    .driver_cmd_tx
-                    .send(DriverCommand::AnswerPermission {
-                        request_id,
-                        decision,
-                        reply: driver_tx,
-                    })
-                    .is_err()
-                {
-                    let _ = reply.send(Err(SessionError::Driver(DriverError::Closed)));
-                    return;
-                }
-                let _ = reply.send(Ok(driver_rx));
-            }
-            ActorCommand::Stop { reason, reply } => {
-                if self.terminated {
-                    let _ = reply.send(Ok(()));
-                    return;
-                }
-                self.closing_replies.push(reply);
-                self.initiate_stop(reason);
-            }
-            ActorCommand::Subscribe { reply } => {
-                let _ = reply.send(self.events_tx.subscribe());
-            }
+            ActorCommand::Stop(reason, reply) => self.begin_stop(reason, Some(reply)),
+            ActorCommand::Subscribe(reply) => drop(reply.send(self.events_tx.subscribe())),
         }
     }
 
     fn handle_prompt(
         &mut self,
-        text: String,
+        blocks: ContentBlocks,
         allow_queue: bool,
     ) -> Result<PromptEnqueueResult, SessionError> {
-        if self.terminated || self.stop_reason.is_some() || self.record.state.is_terminal() {
-            return Err(SessionError::InvalidState(format!(
-                "session '{}' is in state '{}' and cannot accept prompts",
-                self.record.id, self.record.state
-            )));
+        self.ensure_accepting_commands()?;
+        if blocks.is_empty() {
+            return Err(SessionError::InvalidInput(
+                "prompt must contain at least one content block".into(),
+            ));
+        }
+        if self.driver_cmd_tx.is_closed() {
+            return Err(SessionError::Driver(DriverError::Closed));
         }
 
-        let can_run_now = self.record.state == SessionState::Idle
+        let can_run_now = matches!(self.lifecycle, ActorLifecycle::Active)
+            && self.record.state == SessionState::Idle
             && self.running_turn.is_none()
             && self.queue.is_empty();
-
         if !can_run_now && !allow_queue {
             return Err(SessionError::Busy(format!(
                 "session '{}' is currently '{}' and queueing is disabled",
@@ -346,156 +396,255 @@ impl SessionActor {
 
         let turn = self.next_turn;
         self.next_turn = self.next_turn.saturating_add(1);
+        let text = summarize_blocks_text(&blocks.stored);
+        let body = EventBody::PromptReceived {
+            text: text.clone(),
+            blocks: blocks.stored.clone(),
+        };
+        self.emit_event_checked(Some(turn), body, None)?;
 
         if can_run_now {
-            self.start_turn(turn, text)?;
-            Ok(PromptEnqueueResult {
+            self.start_turn(turn, text, blocks)?;
+            return Ok(PromptEnqueueResult {
                 turn,
                 queued: false,
                 position: 0,
-            })
-        } else {
-            self.queue.push_back(QueuedPrompt { turn, text });
-            Ok(PromptEnqueueResult {
-                turn,
-                queued: true,
-                position: self.queue.len(),
-            })
+            });
         }
+        self.snapshot.current_turn = self.running_turn.or(self.record.current_turn);
+        self.queue.push_back(QueuedPrompt { turn, text, blocks });
+        Ok(PromptEnqueueResult {
+            turn,
+            queued: true,
+            position: self.queue.len(),
+        })
     }
 
-    fn start_turn(&mut self, turn: u64, text: String) -> Result<(), SessionError> {
-        self.running_turn = Some(turn);
-        self.record.state = SessionState::Running;
-        self.record.current_turn = Some(turn);
-        self.snapshot.state = SessionState::Running;
-        self.snapshot.current_turn = Some(turn);
-        self.sync_store_state();
-
-        if self
-            .driver_cmd_tx
-            .send(DriverCommand::Prompt { turn, text })
-            .is_err()
-        {
-            return Err(SessionError::Driver(DriverError::Closed));
+    fn prepare_steer(&self, blocks: ContentBlocks) -> Result<PreparedSteer, SessionError> {
+        if blocks.is_empty() {
+            return Err(SessionError::InvalidInput(
+                "steer must contain at least one content block".to_string(),
+            ));
         }
+        let turn = match (&self.lifecycle, self.record.state, self.running_turn) {
+            (ActorLifecycle::Active, SessionState::Running, Some(turn)) => turn,
+            _ => {
+                return Err(SessionError::InvalidState(format!(
+                    "session '{}' cannot be steered in state '{}'; steer requires state 'running'",
+                    self.record.id, self.record.state
+                )));
+            }
+        };
+        let text = summarize_blocks_text(&blocks.stored);
+        let rx = self.send_driver_rpc(|reply| DriverCommand::Steer {
+            turn,
+            blocks: blocks.driver,
+            reply,
+        })?;
+        Ok(PreparedSteer {
+            turn,
+            text,
+            stored: blocks.stored,
+            rx,
+        })
+    }
+
+    fn finish_steer(&mut self, completed: CompletedSteer) {
+        let outcome = match completed.result {
+            Ok((outcome, reason)) => {
+                if self.is_terminated() {
+                    Err(SessionError::InvalidState(format!(
+                        "session '{}' has ended",
+                        self.record.id
+                    )))
+                } else {
+                    let submitted = EventBody::SteerSubmitted {
+                        text: completed.text,
+                        blocks: completed.stored,
+                    };
+                    let applied = EventBody::SteerApplied {
+                        outcome,
+                        reason: reason.clone(),
+                    };
+                    self.emit_event_checked(Some(completed.turn), submitted, None)
+                        .and_then(|_| self.emit_event_checked(Some(completed.turn), applied, None))
+                        .map(|_| {
+                            if self.running_turn.is_some() {
+                                self.snapshot.current_turn = self.running_turn;
+                            }
+                            SteerResult {
+                                turn: completed.turn,
+                                outcome,
+                                reason,
+                            }
+                        })
+                }
+            }
+            Err(DriverError::UnsupportedCapability(msg)) => {
+                Err(SessionError::UnsupportedCapability(msg))
+            }
+            Err(err) => Err(SessionError::Driver(err)),
+        };
+        let _ = completed.reply.send(outcome);
+    }
+
+    fn handle_cancel(&mut self) -> Result<(), SessionError> {
+        self.ensure_accepting_commands()?;
+        self.queue.clear();
+        let _ = self.driver_cmd_tx.send(DriverCommand::Cancel);
         Ok(())
     }
 
+    fn handle_answer_permission(
+        &mut self,
+        request_id: String,
+        decision: PermissionDecision,
+    ) -> Result<oneshot::Receiver<Result<(), DriverError>>, SessionError> {
+        self.ensure_accepting_commands()?;
+        if !self
+            .snapshot
+            .pending_permissions
+            .iter()
+            .any(|p| p.request_id == request_id)
+        {
+            return Err(SessionError::PermissionNotFound(request_id));
+        }
+        self.send_driver_rpc(|reply| DriverCommand::AnswerPermission {
+            request_id,
+            decision,
+            reply,
+        })
+    }
+
+    fn handle_answer_elicitation(
+        &mut self,
+        request_id: String,
+        submission: ElicitationSubmission,
+    ) -> Result<oneshot::Receiver<Result<(), DriverError>>, SessionError> {
+        self.ensure_accepting_commands()?;
+        let Some(info) = self
+            .snapshot
+            .pending_elicitation
+            .as_ref()
+            .filter(|pending| pending.request_id == request_id)
+        else {
+            return Err(SessionError::ElicitationNotFound(request_id));
+        };
+        info.validate_submission(&submission)
+            .map_err(SessionError::InvalidInput)?;
+        self.send_driver_rpc(|reply| DriverCommand::AnswerElicitation {
+            request_id,
+            submission,
+            reply,
+        })
+    }
+
+    fn begin_stop(
+        &mut self,
+        reason: String,
+        reply: Option<oneshot::Sender<Result<(), SessionError>>>,
+    ) {
+        match &mut self.lifecycle {
+            ActorLifecycle::Terminated => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(Ok(()));
+                }
+            }
+            ActorLifecycle::Stopping {
+                closing_replies, ..
+            } => {
+                if let Some(tx) = reply {
+                    closing_replies.push(tx);
+                }
+            }
+            ActorLifecycle::Starting { .. } | ActorLifecycle::Active => {
+                self.lifecycle = ActorLifecycle::Stopping {
+                    reason,
+                    closing_replies: reply.into_iter().collect(),
+                };
+                self.queue.clear();
+                if !self.record.state.is_terminal() && self.record.state != SessionState::Stopping {
+                    self.set_state(SessionState::Stopping);
+                }
+                let _ = self.driver_cmd_tx.send(DriverCommand::Close);
+            }
+        }
+    }
+
+    fn start_turn(
+        &mut self,
+        turn: u64,
+        text: String,
+        blocks: ContentBlocks,
+    ) -> Result<(), SessionError> {
+        if self.driver_cmd_tx.is_closed() {
+            return Err(SessionError::Driver(DriverError::Closed));
+        }
+        self.running_turn = Some(turn);
+        self.record.current_turn = Some(turn);
+        self.record.last_error = None;
+        self.snapshot.current_turn = Some(turn);
+        self.set_state(SessionState::Running);
+
+        let body = EventBody::TurnStarted {
+            prompt: text,
+            blocks: blocks.stored,
+        };
+        self.emit_event_checked(Some(turn), body, None)?;
+        self.driver_cmd_tx
+            .send(DriverCommand::Prompt {
+                turn,
+                blocks: blocks.driver,
+            })
+            .map_err(|_| SessionError::Driver(DriverError::Closed))
+    }
+
     fn dispatch_next_if_ready(&mut self) {
-        if self.terminated || self.stop_reason.is_some() || self.running_turn.is_some() {
-            return;
-        }
-        if !self.ready_received && self.record.state == SessionState::Starting {
-            return;
-        }
-        if !self.snapshot.pending_permissions.is_empty() {
+        if !matches!(self.lifecycle, ActorLifecycle::Active)
+            || self.running_turn.is_some()
+            || !self.snapshot.pending_permissions.is_empty()
+            || self.snapshot.pending_elicitation.is_some()
+        {
             return;
         }
         if let Some(next) = self.queue.pop_front() {
-            if let Err(err) = self.start_turn(next.turn, next.text) {
+            if let Err(err) = self.start_turn(next.turn, next.text, next.blocks) {
                 tracing::warn!(session_id = %self.record.id, error = %err, "failed to dispatch queued prompt");
             }
         } else if self.record.state != SessionState::Idle {
-            self.record.state = SessionState::Idle;
-            self.snapshot.state = SessionState::Idle;
-            self.sync_store_state();
+            self.set_state(SessionState::Idle);
         }
-    }
-
-    fn initiate_stop(&mut self, reason: String) {
-        if self.terminated {
-            return;
-        }
-        if self.stop_reason.is_none() {
-            self.stop_reason = Some(reason);
-        }
-        self.queue.clear();
-        if !self.record.state.is_terminal() && self.record.state != SessionState::Stopping {
-            self.record.state = SessionState::Stopping;
-            self.snapshot.state = SessionState::Stopping;
-            self.sync_store_state();
-        }
-        let _ = self.driver_cmd_tx.send(DriverCommand::Close);
     }
 
     fn on_signal(&mut self, sig: DriverSignal) {
-        if self.terminated {
+        if self.is_terminated() {
             return;
         }
         match sig {
             DriverSignal::Ready {
-                agent_session_id,
+                external_session_id,
                 pid,
-                adapter,
-            } => {
-                if self.stop_reason.is_some() || self.record.state.is_terminal() {
-                    return;
-                }
-                self.ready_received = true;
-                if agent_session_id.is_some() {
-                    self.record.agent_session_id = agent_session_id.clone();
-                }
-                if pid.is_some() {
-                    self.record.pid = pid;
-                }
-                self.record.state = SessionState::Idle;
-                self.snapshot.state = SessionState::Idle;
-                self.sync_store_state();
-
-                self.emit_event(
-                    None,
-                    EventBody::SessionStarted {
-                        agent: self.record.agent.clone(),
-                        cwd: self.record.cwd.clone(),
-                        agent_session_id,
-                        adapter,
-                        pid,
-                    },
-                    None,
-                );
-
-                self.dispatch_next_if_ready();
-            }
-            DriverSignal::Event { turn, body, raw } => {
-                self.handle_driver_event(turn, body, raw);
-            }
-            DriverSignal::PermissionPending(info) => {
-                if self.stop_reason.is_some() || self.record.state.is_terminal() {
-                    return;
-                }
-                if let Some(existing) = self
-                    .snapshot
-                    .pending_permissions
-                    .iter_mut()
-                    .find(|p| p.request_id == info.request_id)
-                {
-                    *existing = info;
-                } else {
-                    self.snapshot.pending_permissions.push(info);
-                }
-                self.snapshot.state = SessionState::WaitingPermission;
-                self.record.state = SessionState::WaitingPermission;
-                self.sync_store_state();
-            }
+                plugin_version,
+                options,
+            } => self.handle_ready(external_session_id, pid, plugin_version, options),
+            DriverSignal::Event { turn, body, raw } => self.handle_driver_event(turn, body, raw),
+            DriverSignal::PermissionPending(info) => self.handle_permission_pending(info),
             DriverSignal::PermissionResolved { request_id } => {
                 self.snapshot
                     .pending_permissions
                     .retain(|p| p.request_id != request_id);
-                if self.stop_reason.is_some() || self.record.state.is_terminal() {
-                    return;
+                if !self.is_closed_for_work() {
+                    self.resume_if_wait_cleared(SessionState::WaitingPermission);
                 }
-                if self.snapshot.pending_permissions.is_empty()
-                    && self.record.state == SessionState::WaitingPermission
-                {
-                    let next_state = if self.running_turn.is_some() {
-                        SessionState::Running
-                    } else {
-                        SessionState::Idle
-                    };
-                    self.record.state = next_state;
-                    self.snapshot.state = next_state;
-                    self.sync_store_state();
+            }
+            DriverSignal::ElicitationPending(info) => self.handle_elicitation_pending(info),
+            DriverSignal::ElicitationResolved { request_id } => {
+                let _ = self
+                    .snapshot
+                    .pending_elicitation
+                    .take_if(|e| e.request_id == request_id);
+                if !self.is_closed_for_work() {
+                    self.resume_if_wait_cleared(SessionState::WaitingInput);
                 }
             }
             DriverSignal::TurnCompleted { turn } => {
@@ -504,23 +653,115 @@ impl SessionActor {
                     self.dispatch_next_if_ready();
                 }
             }
-            DriverSignal::Exited { reason, is_error } => {
-                self.finish_session(reason, is_error);
-            }
+            DriverSignal::Exited { reason, is_error } => self.finish_session(reason, is_error),
         }
     }
 
-    fn handle_driver_event(
+    fn handle_ready(
         &mut self,
-        turn: Option<u64>,
-        body: EventBody,
-        raw: Option<serde_json::Value>,
+        external_session_id: Option<String>,
+        pid: Option<u32>,
+        plugin_version: Option<String>,
+        options: Vec<OptionDescriptor>,
     ) {
+        let ActorLifecycle::Starting { resume } = self.lifecycle else {
+            return;
+        };
+        if self.record.state.is_terminal() {
+            return;
+        }
+        self.lifecycle = ActorLifecycle::Active;
+
+        let ready_event = if resume {
+            let updated = match self
+                .store
+                .mark_session_resumed(&self.record.id, external_session_id.as_deref())
+            {
+                Ok(updated) => updated,
+                Err(err) => {
+                    tracing::error!(session_id = %self.record.id, error = %err, "failed to mark session resumed");
+                    self.finish_session(format!("failed to mark session resumed: {err}"), true);
+                    return;
+                }
+            };
+            self.record.resume_count = updated.resume_count;
+            self.record.external_session_id = updated.external_session_id;
+            self.record.last_error = None;
+            self.record.last_seq = self.record.last_seq.max(updated.last_seq);
+            self.snapshot.last_error = None;
+            EventBody::SessionResumed {
+                external_session_id: self.record.external_session_id.clone(),
+                resumed_from_seq: self.record.last_seq,
+            }
+        } else {
+            if external_session_id.is_some() {
+                self.record.external_session_id = external_session_id.clone();
+            }
+            EventBody::SessionStarted {
+                plugin_id: self.record.plugin_id.clone(),
+                cwd: self.record.cwd.clone(),
+                external_session_id,
+                plugin_version,
+                pid,
+            }
+        };
+
+        if pid.is_some() {
+            self.record.pid = pid;
+        }
+        self.set_state(SessionState::Idle);
+        self.emit_event(None, ready_event, None);
+        if !options.is_empty() {
+            self.emit_event(None, EventBody::OptionsUpdated { options }, None);
+        }
+        self.dispatch_next_if_ready();
+    }
+
+    fn handle_permission_pending(&mut self, info: PendingPermissionInfo) {
+        if self.is_closed_for_work() {
+            return;
+        }
+        if let Some(existing) = self
+            .snapshot
+            .pending_permissions
+            .iter_mut()
+            .find(|p| p.request_id == info.request_id)
+        {
+            *existing = info;
+        } else {
+            self.snapshot.pending_permissions.push(info);
+        }
+        self.set_state(SessionState::WaitingPermission);
+    }
+
+    fn handle_elicitation_pending(&mut self, info: PendingElicitationInfo) {
+        if self.is_closed_for_work() {
+            return;
+        }
+        if !self.is_pending_elicitation(&info.request_id) {
+            let body = EventBody::ElicitationPending {
+                request_id: info.request_id.clone(),
+                title: info.title.clone(),
+                description: info.description.clone(),
+                fields: info.fields.clone(),
+                expires_at: info.expires_at.clone(),
+            };
+            self.emit_event(self.running_turn.or(self.record.current_turn), body, None);
+        }
+        self.snapshot.pending_elicitation = Some(info);
+        self.set_state(SessionState::WaitingInput);
+    }
+
+    fn handle_driver_event(&mut self, turn: Option<u64>, body: EventBody, raw: Option<Value>) {
+        if let EventBody::ElicitationPending { request_id, .. } = &body
+            && self.is_pending_elicitation(request_id)
+        {
+            return;
+        }
         let Some(ev) = self.emit_event(turn, body, raw) else {
             return;
         };
-
-        if self.stop_reason.is_some() || self.record.state.is_terminal() {
+        if self.is_closed_for_work() {
             return;
         }
 
@@ -530,129 +771,116 @@ impl SessionActor {
                     self.running_turn = Some(t);
                     self.record.current_turn = Some(t);
                 }
-                self.record.state = SessionState::Running;
                 self.record.last_error = None;
-                self.sync_store_state();
+                self.set_state(SessionState::Running);
             }
             EventBody::PermissionRequested { .. } => {
-                self.record.state = SessionState::WaitingPermission;
-                self.sync_store_state();
+                self.set_state(SessionState::WaitingPermission)
             }
             EventBody::PermissionAnswered { .. } => {
-                if self.snapshot.pending_permissions.is_empty()
-                    && self.record.state == SessionState::WaitingPermission
-                {
-                    let next_state = if self.running_turn.is_some() {
-                        SessionState::Running
-                    } else {
-                        SessionState::Idle
-                    };
-                    self.record.state = next_state;
-                    self.snapshot.state = next_state;
-                    self.sync_store_state();
-                }
+                self.resume_if_wait_cleared(SessionState::WaitingPermission);
             }
-            EventBody::TurnFinished { .. } => {
-                if self.queue.is_empty() && self.snapshot.pending_permissions.is_empty() {
-                    self.running_turn = None;
-                    self.record.state = SessionState::Idle;
-                    self.snapshot.state = SessionState::Idle;
-                    self.sync_store_state();
-                } else {
-                    // Keep state Running while queued prompts wait for TurnCompleted.
-                    self.record.state = SessionState::Running;
-                    self.snapshot.state = SessionState::Running;
-                }
+            EventBody::ElicitationPending { .. } => self.set_state(SessionState::WaitingInput),
+            EventBody::ElicitationResolved { .. } => {
+                self.resume_if_wait_cleared(SessionState::WaitingInput);
             }
+            EventBody::TurnFinished { .. } => self.apply_turn_ended_state(),
             EventBody::TurnFailed { error, .. } => {
                 self.record.last_error = Some(error.clone());
-                if self.queue.is_empty() && self.snapshot.pending_permissions.is_empty() {
-                    self.running_turn = None;
-                    self.record.state = SessionState::Idle;
-                    self.snapshot.state = SessionState::Idle;
-                    self.sync_store_state();
-                } else {
-                    self.record.state = SessionState::Running;
-                    self.snapshot.state = SessionState::Running;
-                }
+                self.apply_turn_ended_state();
             }
-            EventBody::SessionStarted { .. } => {
-                self.ready_received = true;
+            EventBody::SessionStarted { .. } | EventBody::SessionResumed { .. } => {
+                if matches!(self.lifecycle, ActorLifecycle::Starting { .. }) {
+                    self.lifecycle = ActorLifecycle::Active;
+                }
                 if self.running_turn.is_none() {
-                    self.record.state = SessionState::Idle;
-                    self.sync_store_state();
+                    self.set_state(SessionState::Idle);
                 }
             }
             _ => {}
         }
     }
 
+    fn apply_turn_ended_state(&mut self) {
+        if self.queue.is_empty()
+            && self.snapshot.pending_permissions.is_empty()
+            && self.snapshot.pending_elicitation.is_none()
+        {
+            self.running_turn = None;
+            self.set_state(SessionState::Idle);
+        } else {
+            self.record.state = SessionState::Running;
+            self.snapshot.state = SessionState::Running;
+        }
+    }
+
     fn finish_session(&mut self, reason: String, is_error: bool) {
-        if self.terminated {
+        if self.is_terminated() {
             return;
         }
-        self.terminated = true;
+        let (stop_reason, closing_replies) =
+            match std::mem::replace(&mut self.lifecycle, ActorLifecycle::Terminated) {
+                ActorLifecycle::Stopping {
+                    reason,
+                    closing_replies,
+                } => (Some(reason), closing_replies),
+                _ => (None, Vec::new()),
+            };
+
         self.queue.clear();
         self.running_turn = None;
         self.record.pid = None;
 
-        let effective_reason = if !is_error {
-            self.stop_reason.take().unwrap_or(reason)
+        let (final_state, terminal_event) = if is_error {
+            self.record.last_error = Some(reason.clone());
+            (
+                SessionState::Error,
+                EventBody::SessionError { error: reason },
+            )
         } else {
-            self.stop_reason = None;
-            reason
+            let reason = stop_reason.unwrap_or(reason);
+            (SessionState::Stopped, EventBody::SessionStopped { reason })
         };
 
-        if is_error {
-            self.record.state = SessionState::Error;
-            self.record.last_error = Some(effective_reason.clone());
-            self.emit_event(
-                self.record.current_turn,
-                EventBody::SessionError {
-                    error: effective_reason,
-                },
-                None,
-            );
-            self.snapshot.state = SessionState::Error;
-        } else {
-            self.record.state = SessionState::Stopped;
-            self.emit_event(
-                self.record.current_turn,
-                EventBody::SessionStopped {
-                    reason: effective_reason,
-                },
-                None,
-            );
-            self.snapshot.state = SessionState::Stopped;
-        }
-
+        self.record.state = final_state;
+        self.emit_event(self.record.current_turn, terminal_event, None);
+        self.snapshot.state = final_state;
+        self.snapshot.active_tools.clear();
+        self.snapshot.pending_permissions.clear();
+        self.snapshot.pending_elicitation = None;
         self.sync_store_state();
 
-        for reply in self.closing_replies.drain(..) {
+        for reply in closing_replies {
             let _ = reply.send(Ok(()));
         }
+    }
+
+    fn emit_event_checked(
+        &mut self,
+        turn: Option<u64>,
+        body: EventBody,
+        raw: Option<Value>,
+    ) -> Result<Event, SessionError> {
+        let ev = self.store.append_event(&self.record.id, turn, body, raw)?;
+        self.record.last_seq = ev.seq;
+        self.record.updated_at = ev.ts.clone();
+        self.record.last_activity_at = ev.ts.clone();
+        self.snapshot.apply_event(&ev);
+        let _ = self.events_tx.send(ev.clone());
+        Ok(ev)
     }
 
     fn emit_event(
         &mut self,
         turn: Option<u64>,
         body: EventBody,
-        raw: Option<serde_json::Value>,
+        raw: Option<Value>,
     ) -> Option<Event> {
-        match self.store.append_event(&self.record.id, turn, body, raw) {
-            Ok(ev) => {
-                self.record.last_seq = ev.seq;
-                self.record.updated_at = ev.ts.clone();
-                self.record.last_activity_at = ev.ts.clone();
-                self.snapshot.apply_event(&ev);
-                let _ = self.events_tx.send(ev.clone());
-                Some(ev)
-            }
-            Err(err) => {
+        self.emit_event_checked(turn, body, raw)
+            .map_err(|err| {
                 tracing::error!(session_id = %self.record.id, error = %err, "failed to append event");
-                None
-            }
-        }
+            })
+            .ok()
     }
 
     fn sync_store_state(&self) {
@@ -661,7 +889,7 @@ impl SessionActor {
             self.record.state,
             self.record.current_turn,
             self.record.pid,
-            self.record.agent_session_id.as_deref(),
+            self.record.external_session_id.as_deref(),
             self.record.last_error.as_deref(),
         ) {
             tracing::error!(session_id = %self.record.id, error = %err, "failed to sync session state");

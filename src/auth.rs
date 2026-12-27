@@ -3,7 +3,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
+
+pub const SERVICE_PROFILE_FILE_NAME: &str = "service-profile.json";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -25,6 +28,8 @@ pub enum AuthError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("invalid service profile in {path}: {reason}")]
+    InvalidProfile { path: PathBuf, reason: String },
     #[error("failed to write service profile {path}: {source}")]
     WriteProfile {
         path: PathBuf,
@@ -35,12 +40,12 @@ pub enum AuthError {
     KeyGeneration(String),
 }
 
+/// Canonical FastWindow v5 `service-app` connection profile stored at
+/// `<data_dir>/service-profile.json` (`{"port": 9380, "key": "..."}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceProfile {
-    pub api_key: String,
     pub port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance_suffix: Option<String>,
+    pub key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -49,88 +54,175 @@ pub struct AuthConfig {
     pub profile_path: PathBuf,
 }
 
+struct ParsedExistingProfile {
+    port: Option<u16>,
+    key: Option<String>,
+    needs_rewrite: bool,
+}
+
 impl AuthConfig {
+    /// Load or bootstrap `<data_dir>/service-profile.json`.
+    ///
+    /// Authority order (aligned with FastWindow v5 `service-app` contract):
+    /// - Port: explicit `port_override` (env / `launch.local.json`) > existing profile `port` > `default_port`.
+    /// - Key: explicit `env_api_key` > existing profile `key` (or legacy `api_key`, migrated on write) > generated 64-hex key.
+    ///
+    /// Existing corrupt profiles fail fast without silent overwrite.
     pub fn load_or_init(
         data_dir: &Path,
-        port: u16,
-        instance_suffix: Option<String>,
+        default_port: u16,
+        port_override: Option<u16>,
         env_api_key: Option<&str>,
     ) -> Result<Self, AuthError> {
+        let profile_path = data_dir.join(SERVICE_PROFILE_FILE_NAME);
+        if default_port == 0 {
+            return Err(AuthError::InvalidProfile {
+                path: profile_path,
+                reason: "default port must be between 1 and 65535".to_string(),
+            });
+        }
+        if port_override == Some(0) {
+            return Err(AuthError::InvalidProfile {
+                path: profile_path,
+                reason: "override port must be between 1 and 65535".to_string(),
+            });
+        }
+
         fs::create_dir_all(data_dir).map_err(|source| AuthError::CreateDir {
             path: data_dir.to_path_buf(),
             source,
         })?;
 
-        let profile_path = data_dir.join("service-profile.json");
+        let env_key = env_api_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string);
 
-        if let Some(env_key) = env_api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            let profile = ServiceProfile {
-                api_key: env_key.to_string(),
-                port,
-                instance_suffix,
-            };
-            write_profile_atomic(&profile_path, &profile)?;
-            return Ok(Self {
-                profile,
-                profile_path,
-            });
-        }
-
-        let existing =
-            match fs::read_to_string(&profile_path) {
-                Ok(raw) => Some(serde_json::from_str::<ServiceProfile>(&raw).map_err(
-                    |source| AuthError::ParseProfile {
-                        path: profile_path.clone(),
-                        source,
-                    },
-                )?),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(source) => {
-                    return Err(AuthError::ReadProfile {
-                        path: profile_path,
-                        source,
-                    });
-                }
-            };
-
-        if let Some(prev) = existing {
-            let trimmed_key = prev.api_key.trim();
-            if !trimmed_key.is_empty() {
-                let profile = ServiceProfile {
-                    api_key: trimmed_key.to_string(),
-                    port,
-                    instance_suffix,
-                };
-                if profile != prev {
-                    write_profile_atomic(&profile_path, &profile)?;
-                }
-                return Ok(Self {
-                    profile,
-                    profile_path,
+        let existing = match fs::read_to_string(&profile_path) {
+            Ok(raw) => Some(parse_existing_profile(&profile_path, &raw)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(AuthError::ReadProfile {
+                    path: profile_path,
+                    source,
                 });
             }
-        }
-
-        let api_key = generate_hex_api_key()?;
-        let profile = ServiceProfile {
-            api_key,
-            port,
-            instance_suffix,
         };
-        write_profile_atomic(&profile_path, &profile)?;
+
+        let (port, key, should_write) = match existing {
+            Some(prev) => {
+                let port = port_override.or(prev.port).unwrap_or(default_port);
+                let (key, generated) = match env_key {
+                    Some(k) => (k, false),
+                    None => match prev.key.as_ref() {
+                        Some(k) => (k.clone(), false),
+                        None => (generate_hex_api_key()?, true),
+                    },
+                };
+                let changed = prev.needs_rewrite
+                    || generated
+                    || prev.port != Some(port)
+                    || prev.key.as_deref() != Some(key.as_str());
+                (port, key, changed)
+            }
+            None => {
+                let port = port_override.unwrap_or(default_port);
+                let key = match env_key {
+                    Some(k) => k,
+                    None => generate_hex_api_key()?,
+                };
+                (port, key, true)
+            }
+        };
+
+        let profile = ServiceProfile { port, key };
+        if should_write {
+            write_profile_atomic(&profile_path, &profile)?;
+        }
         Ok(Self {
             profile,
             profile_path,
         })
     }
 
+    pub fn port(&self) -> u16 {
+        self.profile.port
+    }
+
     pub fn api_key(&self) -> &str {
-        &self.profile.api_key
+        &self.profile.key
     }
 
     pub fn verify_token(&self, candidate: &str) -> bool {
-        constant_time_eq(self.profile.api_key.as_bytes(), candidate.as_bytes())
+        constant_time_eq(self.profile.key.as_bytes(), candidate.as_bytes())
     }
+}
+
+fn parse_existing_profile(path: &Path, raw: &str) -> Result<ParsedExistingProfile, AuthError> {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let doc: Value = serde_json::from_str(clean).map_err(|source| AuthError::ParseProfile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let Some(obj) = doc.as_object() else {
+        return Err(AuthError::InvalidProfile {
+            path: path.to_path_buf(),
+            reason: "service profile must be a JSON object".to_string(),
+        });
+    };
+
+    let port = match obj.get("port") {
+        Some(value) => Some(parse_profile_port(path, value)?),
+        None => None,
+    };
+
+    let (key, migrated_legacy_key) = match obj.get("key") {
+        Some(value) => (Some(parse_profile_key(path, "key", value)?), false),
+        None => match obj.get("api_key") {
+            Some(value) => (Some(parse_profile_key(path, "api_key", value)?), true),
+            None => (None, false),
+        },
+    };
+
+    let has_non_canonical_keys = obj.keys().any(|k| k != "port" && k != "key");
+    Ok(ParsedExistingProfile {
+        port,
+        key,
+        needs_rewrite: migrated_legacy_key || has_non_canonical_keys,
+    })
+}
+
+fn parse_profile_port(path: &Path, value: &Value) -> Result<u16, AuthError> {
+    let Some(raw_port) = value.as_u64() else {
+        return Err(AuthError::InvalidProfile {
+            path: path.to_path_buf(),
+            reason: "port must be an integer between 1 and 65535".to_string(),
+        });
+    };
+    if raw_port == 0 || raw_port > u64::from(u16::MAX) {
+        return Err(AuthError::InvalidProfile {
+            path: path.to_path_buf(),
+            reason: format!("port must be between 1 and 65535, got {raw_port}"),
+        });
+    }
+    Ok(raw_port as u16)
+}
+
+fn parse_profile_key(path: &Path, field: &str, value: &Value) -> Result<String, AuthError> {
+    let Some(text) = value.as_str() else {
+        return Err(AuthError::InvalidProfile {
+            path: path.to_path_buf(),
+            reason: format!("{field} must be a non-empty string"),
+        });
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(AuthError::InvalidProfile {
+            path: path.to_path_buf(),
+            reason: format!("{field} must not be empty"),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn extract_bearer_token<'a>(
@@ -237,9 +329,10 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn generates_and_reuses_api_key_in_service_profile() {
+    fn generates_canonical_fastwindow_profile_and_reuses_persisted_port_and_key() {
         let tmp = TempDir::new().unwrap();
-        let auth1 = AuthConfig::load_or_init(tmp.path(), 9380, Some("s1".into()), None).unwrap();
+        let auth1 = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap();
+        assert_eq!(auth1.port(), 9380);
         assert_eq!(auth1.api_key().len(), 64);
         assert!(
             auth1
@@ -249,26 +342,104 @@ mod tests {
         );
         assert!(auth1.profile_path.is_file());
 
-        // Second init without env key reuses existing key and updates port/suffix if changed.
-        let auth2 = AuthConfig::load_or_init(tmp.path(), 9400, Some("s2".into()), None).unwrap();
-        assert_eq!(auth2.api_key(), auth1.api_key());
-        assert_eq!(auth2.profile.port, 9400);
-        assert_eq!(auth2.profile.instance_suffix.as_deref(), Some("s2"));
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(&auth1.profile_path).unwrap()).unwrap();
+        let obj = raw.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["port"], 9380);
+        assert_eq!(obj["key"], auth1.api_key());
+        assert!(!obj.contains_key("api_key"));
+
+        // Simulate FastWindow editing port & key in service-profile.json before restart.
+        fs::write(
+            &auth1.profile_path,
+            r#"{ "port": 19888, "key": "  fw-edited-key  " }"#,
+        )
+        .unwrap();
+
+        let auth2 = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap();
+        assert_eq!(auth2.port(), 19888);
+        assert_eq!(auth2.api_key(), "fw-edited-key");
+
+        // Explicit port override takes precedence and updates persisted port while keeping key.
+        let auth3 = AuthConfig::load_or_init(tmp.path(), 9380, Some(19999), None).unwrap();
+        assert_eq!(auth3.port(), 19999);
+        assert_eq!(auth3.api_key(), "fw-edited-key");
 
         let saved: ServiceProfile =
-            serde_json::from_str(&fs::read_to_string(&auth2.profile_path).unwrap()).unwrap();
-        assert_eq!(saved, auth2.profile);
+            serde_json::from_str(&fs::read_to_string(&auth3.profile_path).unwrap()).unwrap();
+        assert_eq!(saved, auth3.profile);
     }
 
     #[test]
-    fn regenerates_when_existing_profile_has_empty_key() {
+    fn migrates_legacy_api_key_profile_and_strips_bom() {
         let tmp = TempDir::new().unwrap();
-        let profile_path = tmp.path().join("service-profile.json");
-        fs::write(&profile_path, r#"{"api_key":"   ","port":9380}"#).unwrap();
+        let profile_path = tmp.path().join(SERVICE_PROFILE_FILE_NAME);
+        fs::write(
+            &profile_path,
+            "\u{feff}{\"api_key\":\"legacy-secret-token\",\"port\":9412,\"instance_suffix\":\"old\"}",
+        )
+        .unwrap();
 
         let auth = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap();
-        assert_eq!(auth.api_key().len(), 64);
-        assert_ne!(auth.api_key().trim(), "");
+        assert_eq!(auth.port(), 9412);
+        assert_eq!(auth.api_key(), "legacy-secret-token");
+
+        let rewritten: Value =
+            serde_json::from_str(&fs::read_to_string(&profile_path).unwrap()).unwrap();
+        let obj = rewritten.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["port"], 9412);
+        assert_eq!(obj["key"], "legacy-secret-token");
+        assert!(!obj.contains_key("api_key"));
+    }
+
+    #[test]
+    fn completes_partial_profile_from_pre_boot_fastwindow_edit() {
+        let tmp_port = TempDir::new().unwrap();
+        let port_only_path = tmp_port.path().join(SERVICE_PROFILE_FILE_NAME);
+        fs::write(&port_only_path, r#"{ "port": 19555 }"#).unwrap();
+
+        let auth_port = AuthConfig::load_or_init(tmp_port.path(), 9380, None, None).unwrap();
+        assert_eq!(auth_port.port(), 19555);
+        assert_eq!(auth_port.api_key().len(), 64);
+
+        let tmp_key = TempDir::new().unwrap();
+        let key_only_path = tmp_key.path().join(SERVICE_PROFILE_FILE_NAME);
+        fs::write(&key_only_path, r#"{ "key": "pre-set-key" }"#).unwrap();
+
+        let auth_key = AuthConfig::load_or_init(tmp_key.path(), 9380, None, None).unwrap();
+        assert_eq!(auth_key.port(), 9380);
+        assert_eq!(auth_key.api_key(), "pre-set-key");
+    }
+
+    #[test]
+    fn fails_fast_on_corrupt_or_invalid_profile_without_overwriting() {
+        for bad in [
+            "",
+            "{ broken",
+            "[]",
+            "null",
+            r#"{"port":0,"key":"valid"}"#,
+            r#"{"port":65536,"key":"valid"}"#,
+            r#"{"port":"9380","key":"valid"}"#,
+            r#"{"port":9380,"key":""}"#,
+            r#"{"port":9380,"key":"   "}"#,
+            r#"{"port":9380,"key":123}"#,
+            r#"{"port":9380,"api_key":"   "}"#,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let profile_path = tmp.path().join(SERVICE_PROFILE_FILE_NAME);
+            fs::write(&profile_path, bad).unwrap();
+
+            let err = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap_err();
+            assert!(!err.to_string().is_empty(), "expected failure for {bad}");
+            assert_eq!(
+                fs::read_to_string(&profile_path).unwrap(),
+                bad,
+                "corrupt profile must not be overwritten for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -276,13 +447,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let auth1 = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap();
         let auth2 =
-            AuthConfig::load_or_init(tmp.path(), 9381, Some("x".into()), Some("env-override-key"))
+            AuthConfig::load_or_init(tmp.path(), 9380, Some(9381), Some("env-override-key"))
                 .unwrap();
 
         assert_ne!(auth1.api_key(), auth2.api_key());
+        assert_eq!(auth2.port(), 9381);
         assert_eq!(auth2.api_key(), "env-override-key");
 
-        let auth3 = AuthConfig::load_or_init(tmp.path(), 9381, Some("x".into()), None).unwrap();
+        let auth3 = AuthConfig::load_or_init(tmp.path(), 9380, None, None).unwrap();
+        assert_eq!(auth3.port(), 9381);
         assert_eq!(auth3.api_key(), "env-override-key");
     }
 

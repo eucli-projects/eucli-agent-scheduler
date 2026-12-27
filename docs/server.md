@@ -2,36 +2,42 @@
 
 # 服务端说明（`eucli-agent-scheduler`）
 
-默认监听 `127.0.0.1:9380`，数据目录默认为 `<可执行文件所在目录>/data`（`package/` 形态取上一级 `data`，存放 `scheduler.db` 与 `service-profile.json`）。
+默认监听 `127.0.0.1:9380`，数据目录默认锚定于 `<可执行文件所在目录>/data`（与 FastWindow v5 `service-app` 安装目录 `<apps>/eucli-agent-scheduler/package/data/` 一致，覆盖式更新不会触碰 `data/`；其内存放 `scheduler.db`、`service-profile.json`、`attachments/`、`plugins/` 与 `plugins-data/`）。
+
+## FastWindow v5 托管身份与就绪信号
+
+- **应用清单**：根目录 `fw-app.json` 声明 `type: "service-app"`、`id: "eucli-agent-scheduler"`、`package.windowsExecutable: "eucli-agent-scheduler.exe"`、`package.icon: "assets/icon.svg"`、`service.ready: { type: "log", match: "is ready", timeoutSeconds: 30 }` 与 `service.stop: { type: "terminate" }`，版本号统一以 `Cargo.toml` 为唯一事实源。
+- **就绪判定契约**：服务端仅在 TCP 端口真正绑定成功后输出包含 `is ready` 的标准就绪行（`eucli-agent-scheduler v<version> is ready — listening on http://<addr>`）；端口占用或配置损坏时快速失败且绝不输出该标记。
+- **版本探测**：`eucli-agent-scheduler --version` 输出 `eucli-agent-scheduler <version>` 后直接退出（退出码 `0`），不触碰数据目录。
 
 ## 配置优先级
 
-`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json`（见 [launch/README.md](../launch/README.md)） > 内置默认值。完整环境变量清单与校验规则以 `src/config.rs` 为准。
+- **常规参数**：`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json`（见 [launch/README.md](../launch/README.md)） > 内置默认值。完整环境变量清单（含商店索引源、下载白名单、心跳与交互超时、附件体积上限）与校验规则以 `src/config.rs` 为准。
+- **监听端口与访问密钥**：显式环境变量（`EUCLI_AGENT_SCHEDULER_PORT` / `EUCLI_AGENT_SCHEDULER_API_KEY`） > `launch.local.json`（仅端口） > `<data_dir>/service-profile.json` > 内置默认值（`9380` 与首次自动生成的 64 位随机十六进制密钥）。
 
-## 鉴权与密钥画像
+## 鉴权与服务画像
 
 - `GET /health` 免鉴权；所有 `/v1/*` 路由强制要求 Bearer 鉴权（支持请求头 `Authorization: Bearer <key>` 或查询参数 `?token=<key>` 适配浏览器 SSE）。
-- 密钥加载优先级：显式 `EUCLI_AGENT_SCHEDULER_API_KEY`（写入画像） > 复用 `<data_dir>/service-profile.json` 中已有 `api_key` > 随机生成 64 位十六进制密钥并原子写入画像（Unix 下权限 `0600`）。
+- **标准服务画像（`<data_dir>/service-profile.json`）**：采用 FastWindow 宿主统一契约 `{"port": 9380, "key": "<key>"}`（Unix 下权限 `0600`），可由 FastWindow 宿主直接查看与修改并在重启后生效；若检测到旧版 `api_key` 字段，启动时自动读旧写新迁移为 `key`；若文件 JSON 损坏或端口/密钥非法则直接快速失败，绝不静默覆写。
 
-## `agents.toml` 三级表级覆盖
+## HTTP / SSE 接口全景
 
-按以下顺序合并覆盖（后者字段覆盖前者）：
+- **健康探活**：`GET /health`
+- **插件与静态商店**：
+  - `GET /v1/plugins`、`GET /v1/plugins/{id}`（支持 `?probe_options=true&cwd=...`）
+  - `PUT /v1/plugins/{id}/enable`、`PUT /v1/plugins/{id}/disable`、`PUT /v1/plugins/{id}/config`
+  - `POST /v1/plugins/import`（原始 ZIP 或 Base64）、`POST /v1/plugins/{id}/install`、`POST /v1/plugins/{id}/update`、`POST /v1/plugins/{id}/cancel`、`GET /v1/plugins/{id}/install-state`、`DELETE /v1/plugins/{id}`
+  - `GET /v1/store/plugins`
+- **会话调度与交互**：
+  - `POST /v1/sessions`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、`DELETE /v1/sessions/{id}`
+  - `POST /v1/sessions/{id}/resume`（历史会话恢复，校验插件 `resume` 能力位）
+  - `POST /v1/sessions/{id}/prompts`（支持纯文本与多模态图片/资源内容块，图片校验插件 `multimodalImage` 能力位）
+  - `POST /v1/sessions/{id}/steer`（运行中插话，校验插件 `steering` 能力位）
+  - `POST /v1/sessions/{id}/cancel`
+  - `POST /v1/sessions/{id}/permissions/{req_id}`（危险操作权限审批）
+  - `POST /v1/sessions/{id}/elicitations/{req_id}`（结构化表单提问提交/取消）
+  - `GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/stream`（SSE 实时流，支持 `?after_seq=` 与 `Last-Event-ID` 断点续传）
 
-1. 编译期内置根目录 `agents.toml`
-2. `<data_dir>/agents.toml`（若存在）
-3. `EUCLI_AGENT_SCHEDULER_AGENTS_FILE` 指定文件（若已配置且存在）
+精确请求/响应结构与错误码定义以 `src/api/mod.rs`、`src/api/plugins.rs` 与 `src/api/sessions.rs` 为准。
 
-## HTTP / SSE 接口边界
-
-- 健康检查：`GET /health`
-- Agent 探测：`GET /v1/agents`
-- 会话与回合控制：`/v1/sessions`（创建、列表、详情、提交提示词、取消、停止/清理）
-- 权限审批：`POST /v1/sessions/{id}/permissions/{req_id}`
-- 事件查询与实时流：`GET /v1/sessions/{id}/events` 与 `GET /v1/sessions/{id}/stream`（SSE，支持 `?after_seq=` / `Last-Event-ID` 断点续传）
-
-精确请求/响应字段定义以 `src/api.rs` 为准。
-
-<!-- edm-dep: src/config.rs @ 34a722218ae6 -->
-<!-- edm-dep: src/auth.rs @ 34a722218ae6 -->
-<!-- edm-dep: src/api.rs @ f0613205b23d -->
-<!-- edm-dep: agents.toml @ a499a0396a84 -->
+<!-- edm-dep: fw-app.json @ 591b3c814221 -->

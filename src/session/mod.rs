@@ -1,26 +1,23 @@
-//! Session public handle, subscription streams, and persisted replay helpers.
-
 mod actor;
+mod subscription;
 
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
-use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::driver::{AgentDriver, DriverError, DriverLaunchConfig, PermissionDecision};
-use crate::event::{Event, ProgressSnapshot};
+use crate::driver::{
+    AgentDriver, DriverContentBlock, DriverError, DriverLaunchConfig, PermissionDecision,
+};
+use crate::event::{ElicitationSubmission, ProgressSnapshot, SteerOutcome, StoredContentBlock};
 use crate::store::{SessionRecord, Store, StoreError};
 
-use self::actor::ActorCommand;
-pub use self::actor::SessionActor;
+pub use actor::SessionActor;
+use actor::{ActorCommand, ContentBlocks};
+pub use subscription::{SessionSubscription, load_detail_from_store, replay_events_subscription};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 256;
-const SUBSCRIPTION_CHANNEL_CAPACITY: usize = 256;
-const REPLAY_PAGE_SIZE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
@@ -36,6 +33,14 @@ pub struct PromptEnqueueResult {
     pub position: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerResult {
+    pub turn: u64,
+    pub outcome: SteerOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("session not found: {0}")]
@@ -44,6 +49,12 @@ pub enum SessionError {
     InvalidState(String),
     #[error("permission request not found: {0}")]
     PermissionNotFound(String),
+    #[error("elicitation request not found: {0}")]
+    ElicitationNotFound(String),
+    #[error("unsupported capability: {0}")]
+    UnsupportedCapability(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
     #[error("session is busy: {0}")]
     Busy(String),
     #[error("driver error: {0}")]
@@ -54,32 +65,43 @@ pub enum SessionError {
     Internal(String),
 }
 
-/// Ordered, gap-free, deduplicated event subscription stream for a session.
-#[derive(Debug)]
-pub struct SessionSubscription {
-    rx: mpsc::Receiver<Result<Event, SessionError>>,
-}
-
-impl SessionSubscription {
-    pub fn new(rx: mpsc::Receiver<Result<Event, SessionError>>) -> Self {
-        Self { rx }
+/// Produces a human-readable summary of multimodal stored content blocks for
+/// `PromptReceived.text`, `TurnStarted.prompt`, and `SteerSubmitted.text`.
+pub fn summarize_blocks_text(blocks: &[StoredContentBlock]) -> String {
+    let mut parts = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            StoredContentBlock::Text { text } if !text.is_empty() => parts.push(text.clone()),
+            StoredContentBlock::Text { .. } => {}
+            StoredContentBlock::Image {
+                attachment_id,
+                mime_type,
+                size_bytes,
+                filename,
+            } => {
+                let label = filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| &attachment_id[..attachment_id.len().min(12)]);
+                parts.push(format!(
+                    "[image: {label} ({mime_type}, {size_bytes} bytes)]"
+                ));
+            }
+            StoredContentBlock::Resource { uri, mime_type, .. } => {
+                if let Some(mime) = mime_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    parts.push(format!("[resource: {uri} ({mime})]"));
+                } else {
+                    parts.push(format!("[resource: {uri}]"));
+                }
+            }
+        }
     }
-
-    pub async fn recv(&mut self) -> Option<Result<Event, SessionError>> {
-        self.rx.recv().await
-    }
-
-    pub fn into_receiver(self) -> mpsc::Receiver<Result<Event, SessionError>> {
-        self.rx
-    }
-}
-
-impl Stream for SessionSubscription {
-    type Item = Result<Event, SessionError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
+    parts.join("\n")
 }
 
 /// Cloneable handle to a running [`SessionActor`].
@@ -92,7 +114,7 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// Spawns a new driver task and [`SessionActor`] for an inserted `SessionRecord`.
+    /// Spawns a new driver task and [`SessionActor`] for an inserted or resumed `SessionRecord`.
     pub fn spawn(
         record: SessionRecord,
         launch_cfg: DriverLaunchConfig,
@@ -120,21 +142,22 @@ impl SessionHandle {
         broadcast_capacity: usize,
     ) -> Self {
         let id = record.id.clone();
+        let resume = launch_cfg.resume;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (driver_cmd_tx, driver_cmd_rx) = mpsc::unbounded_channel();
         let (driver_sig_tx, driver_sig_rx) = mpsc::unbounded_channel();
         let (events_tx, _) = broadcast::channel(broadcast_capacity.max(1));
         let (finished_tx, finished_rx) = watch::channel(false);
 
-        let driver_task = tokio::spawn(driver.spawn(launch_cfg, driver_cmd_rx, driver_sig_tx));
-
         let actor = SessionActor::new(
             record,
+            resume,
             store.clone(),
             driver_cmd_tx,
             events_tx,
             idle_ttl_secs,
         );
+        let driver_task = tokio::spawn(driver.spawn(launch_cfg, driver_cmd_rx, driver_sig_tx));
 
         tokio::spawn(async move {
             actor.run(cmd_rx, driver_sig_rx, driver_task).await;
@@ -164,10 +187,7 @@ impl SessionHandle {
 
     pub async fn detail(&self) -> Result<SessionDetail, SessionError> {
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(ActorCommand::GetDetail { reply: tx })
-            .is_ok()
+        if self.cmd_tx.send(ActorCommand::GetDetail(tx)).is_ok()
             && let Ok(detail) = rx.await
         {
             return Ok(detail);
@@ -175,30 +195,35 @@ impl SessionHandle {
         load_detail_from_store(&self.store, &self.id)
     }
 
-    pub async fn send_prompt(
+    pub async fn prompt(
         &self,
-        text: impl Into<String>,
+        stored_blocks: Vec<StoredContentBlock>,
+        driver_blocks: Vec<DriverContentBlock>,
         allow_queue: bool,
     ) -> Result<PromptEnqueueResult, SessionError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorCommand::Prompt {
-                text: text.into(),
-                allow_queue,
-                reply: tx,
-            })
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?;
-        rx.await
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?
+        let blocks = ContentBlocks {
+            stored: stored_blocks,
+            driver: driver_blocks,
+        };
+        self.call_actor(|reply| ActorCommand::Prompt(blocks, allow_queue, reply))
+            .await
+    }
+
+    pub async fn steer(
+        &self,
+        stored_blocks: Vec<StoredContentBlock>,
+        driver_blocks: Vec<DriverContentBlock>,
+    ) -> Result<SteerResult, SessionError> {
+        let blocks = ContentBlocks {
+            stored: stored_blocks,
+            driver: driver_blocks,
+        };
+        self.call_actor(|reply| ActorCommand::Steer(blocks, reply))
+            .await
     }
 
     pub async fn cancel(&self) -> Result<(), SessionError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorCommand::Cancel { reply: tx })
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?;
-        rx.await
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?
+        self.call_actor(ActorCommand::Cancel).await
     }
 
     pub async fn answer_permission(
@@ -206,20 +231,30 @@ impl SessionHandle {
         request_id: impl Into<String>,
         decision: PermissionDecision,
     ) -> Result<(), SessionError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorCommand::AnswerPermission {
-                request_id: request_id.into(),
-                decision,
-                reply: tx,
-            })
-            .map_err(|_| SessionError::InvalidState(format!("session '{}' has ended", self.id)))?;
-        let driver_rx = rx.await.map_err(|_| {
-            SessionError::InvalidState(format!("session '{}' has ended", self.id))
-        })??;
+        let driver_rx = self
+            .call_actor(|reply| ActorCommand::AnswerPermission(request_id.into(), decision, reply))
+            .await?;
         let driver_res = driver_rx.await.map_err(|_| DriverError::Closed)?;
         driver_res.map_err(|err| match err {
             DriverError::PermissionNotFound(req_id) => SessionError::PermissionNotFound(req_id),
+            DriverError::UnsupportedCapability(msg) => SessionError::UnsupportedCapability(msg),
+            other => SessionError::Driver(other),
+        })
+    }
+
+    pub async fn answer_elicitation(
+        &self,
+        request_id: String,
+        submission: ElicitationSubmission,
+    ) -> Result<(), SessionError> {
+        let driver_rx = self
+            .call_actor(|reply| ActorCommand::AnswerElicitation(request_id, submission, reply))
+            .await?;
+        let driver_res = driver_rx.await.map_err(|_| DriverError::Closed)?;
+        driver_res.map_err(|err| match err {
+            DriverError::ElicitationNotFound(req_id) => SessionError::ElicitationNotFound(req_id),
+            DriverError::UnsupportedCapability(msg) => SessionError::UnsupportedCapability(msg),
+            DriverError::InvalidState(msg) => SessionError::InvalidState(msg),
             other => SessionError::Driver(other),
         })
     }
@@ -231,16 +266,11 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
-            .send(ActorCommand::Stop {
-                reason: reason.into(),
-                reply: tx,
-            })
-            .is_err()
+            .send(ActorCommand::Stop(reason.into(), tx))
+            .is_ok()
         {
-            self.wait_finished().await;
-            return Ok(());
+            let _ = rx.await;
         }
-        let _ = rx.await;
         self.wait_finished().await;
         Ok(())
     }
@@ -252,139 +282,40 @@ impl SessionHandle {
         after_seq: u64,
     ) -> Result<SessionSubscription, SessionError> {
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(ActorCommand::Subscribe { reply: tx })
-            .is_ok()
+        if self.cmd_tx.send(ActorCommand::Subscribe(tx)).is_ok()
             && let Ok(broadcast_rx) = rx.await
         {
-            return Ok(spawn_live_subscription(
-                self.store.clone(),
+            return Ok(replay_events_subscription(
+                &self.store,
                 self.id.clone(),
                 after_seq,
-                broadcast_rx,
+                Some(broadcast_rx),
             ));
         }
 
-        // Actor already exited: replay persisted events and close the stream.
         if self.store.get_session(&self.id)?.is_none() {
             return Err(SessionError::NotFound(self.id.clone()));
         }
         Ok(replay_events_subscription(
-            self.store.clone(),
+            &self.store,
             self.id.clone(),
             after_seq,
+            None,
         ))
     }
-}
 
-/// Reconstructs a `SessionDetail` for an inactive/historical session from SQLite.
-pub fn load_detail_from_store(
-    store: &Store,
-    session_id: &str,
-) -> Result<SessionDetail, SessionError> {
-    let record = store
-        .get_session(session_id)?
-        .ok_or_else(|| SessionError::NotFound(session_id.to_string()))?;
-    let events = store.list_events(session_id, 0, usize::MAX, false)?;
-    let mut snapshot = ProgressSnapshot::from_events(&events);
-    snapshot.state = record.state;
-    snapshot.last_seq = snapshot.last_seq.max(record.last_seq);
-    if snapshot.current_turn.is_none() {
-        snapshot.current_turn = record.current_turn;
+    async fn call_actor<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> ActorCommand,
+    ) -> Result<T, SessionError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(build(tx))
+            .map_err(|_| self.ended_error())?;
+        rx.await.map_err(|_| self.ended_error())?
     }
-    if snapshot.last_error.is_none() {
-        snapshot.last_error = record.last_error.clone();
-    }
-    Ok(SessionDetail {
-        record,
-        snapshot,
-        queued_prompts: 0,
-    })
-}
 
-/// Creates a subscription stream that replays all persisted events with `seq > after_seq` and closes.
-pub fn replay_events_subscription(
-    store: Store,
-    session_id: String,
-    after_seq: u64,
-) -> SessionSubscription {
-    let (sub_tx, sub_rx) = mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        let mut last_sent_seq = after_seq;
-        let _ = pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx).await;
-    });
-    SessionSubscription::new(sub_rx)
-}
-
-fn spawn_live_subscription(
-    store: Store,
-    session_id: String,
-    after_seq: u64,
-    mut broadcast_rx: broadcast::Receiver<Event>,
-) -> SessionSubscription {
-    let (sub_tx, sub_rx) = mpsc::channel(SUBSCRIPTION_CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        let mut last_sent_seq = after_seq;
-        if !pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx).await {
-            return;
-        }
-
-        loop {
-            match broadcast_rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq > last_sent_seq {
-                        last_sent_seq = ev.seq;
-                        if sub_tx.send(Ok(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx)
-                        .await
-                    {
-                        return;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    // Sweep any events persisted right before the actor closed the broadcast channel.
-                    let _ = pump_persisted_events(&store, &session_id, &mut last_sent_seq, &sub_tx)
-                        .await;
-                    return;
-                }
-            }
-        }
-    });
-    SessionSubscription::new(sub_rx)
-}
-
-/// Returns `true` if pumping should continue (all available pages sent and receiver still open).
-async fn pump_persisted_events(
-    store: &Store,
-    session_id: &str,
-    last_sent_seq: &mut u64,
-    sub_tx: &mpsc::Sender<Result<Event, SessionError>>,
-) -> bool {
-    loop {
-        let page = match store.list_events(session_id, *last_sent_seq, REPLAY_PAGE_SIZE, true) {
-            Ok(events) => events,
-            Err(err) => {
-                let _ = sub_tx.send(Err(SessionError::Store(err))).await;
-                return false;
-            }
-        };
-        let count = page.len();
-        for ev in page {
-            if ev.seq > *last_sent_seq {
-                *last_sent_seq = ev.seq;
-                if sub_tx.send(Ok(ev)).await.is_err() {
-                    return false;
-                }
-            }
-        }
-        if count < REPLAY_PAGE_SIZE {
-            return true;
-        }
+    fn ended_error(&self) -> SessionError {
+        SessionError::InvalidState(format!("session '{}' has ended", self.id))
     }
 }

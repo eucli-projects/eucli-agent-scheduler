@@ -190,6 +190,7 @@ jobs:
         shell: bash
         run: |
           ls -lh "target/release/${{ matrix.server_bin }}" "target/release/${{ matrix.cli_bin }}"
+          "target/release/${{ matrix.server_bin }}" --version
           "target/release/${{ matrix.cli_bin }}" --version
 
       - name: Upload release artifacts
