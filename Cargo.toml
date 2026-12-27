@@ -30,3 +30,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+complexity = { level = "deny", priority = -1 }
+cognitive_complexity = "deny"

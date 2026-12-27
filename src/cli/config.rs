@@ -655,6 +655,7 @@ mod tests {
 
     #[test]
     fn default_config_path_with_respects_env_priority() {
+        let tmp = TempDir::new().unwrap();
         let env = [("EUCLI_AS_CONFIG", "custom/config.json")];
         assert_eq!(
             default_config_path_with(env_map(&env)),
@@ -663,18 +664,20 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let appdata = r"C:\Users\demo\AppData\Roaming";
+            let appdata_dir = tmp.path().join("appdata-roaming");
+            let appdata = appdata_dir.to_str().unwrap();
             let env = [("APPDATA", appdata)];
             assert_eq!(
                 default_config_path_with(env_map(&env)),
-                PathBuf::from(appdata).join("eucli-as").join("config.json")
+                appdata_dir.join("eucli-as").join("config.json")
             );
 
-            let userprofile = r"C:\Users\demo";
+            let userprofile_dir = tmp.path().join("userprofile");
+            let userprofile = userprofile_dir.to_str().unwrap();
             let env = [("USERPROFILE", userprofile)];
             assert_eq!(
                 default_config_path_with(env_map(&env)),
-                PathBuf::from(userprofile)
+                userprofile_dir
                     .join(".config")
                     .join("eucli-as")
                     .join("config.json")
@@ -683,18 +686,20 @@ mod tests {
 
         #[cfg(not(windows))]
         {
-            let xdg = "/home/demo/.config";
+            let xdg_dir = tmp.path().join("xdg-config");
+            let xdg = xdg_dir.to_str().unwrap();
             let env = [("XDG_CONFIG_HOME", xdg)];
             assert_eq!(
                 default_config_path_with(env_map(&env)),
-                PathBuf::from(xdg).join("eucli-as").join("config.json")
+                xdg_dir.join("eucli-as").join("config.json")
             );
 
-            let home = "/home/demo";
+            let home_dir = tmp.path().join("user-home");
+            let home = home_dir.to_str().unwrap();
             let env = [("HOME", home)];
             assert_eq!(
                 default_config_path_with(env_map(&env)),
-                PathBuf::from(home)
+                home_dir
                     .join(".config")
                     .join("eucli-as")
                     .join("config.json")
