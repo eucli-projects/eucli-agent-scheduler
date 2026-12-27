@@ -33,4 +33,4 @@ go -C .dev-tools run ./cmd/run-actions --root .. verify-all-local
 
 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 `windows-x86_64`、`linux-x86_64`、`linux-aarch64` 三平台上运行统一 `verify-all-local` 验收、Linux Go 竞态检测与双二进制发布构建，并上传各平台编译产物；纯文档改动则由 [`.github/workflows/doc-check.yml`](../.github/workflows/doc-check.yml) 独立守护。也可通过根目录 `eucli-run.json` 登记的 `verify-all`（默认经 `ci-route` 路由至云端 CI）、`ci-status` / `ci-watch` 查看云端 CI 状态。
 
-<!-- edm-dep: Cargo.toml @ 63efe0343dbe -->
+<!-- edm-dep: Cargo.toml @ 37e8e90b5048 -->
