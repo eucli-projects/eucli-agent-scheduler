@@ -458,7 +458,7 @@ async fn e2e_plugin_scheduler_full_lifecycle_over_real_tcp() {
     let auth = AuthConfig::load_or_init(
         &config.data_dir,
         config.port,
-        config.instance_suffix.clone(),
+        config.port_override,
         config.api_key.as_deref(),
     )
     .expect("init AuthConfig");

@@ -50,7 +50,7 @@ mod tests {
         let auth = AuthConfig::load_or_init(
             &config.data_dir,
             config.port,
-            config.instance_suffix.clone(),
+            config.port_override,
             Some("test-token"),
         )
         .unwrap();

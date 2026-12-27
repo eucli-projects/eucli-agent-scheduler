@@ -1,6 +1,6 @@
 # eucli-agent-scheduler
 
-基于 Rust 与自研中央插件协议的轻量多 Agent 调度服务器与配套命令行客户端 `eucli-as`（MIT 开源，双二进制物理拆离、零外部运行服务依赖）。
+基于 Rust 与自研中央插件协议的轻量多 Agent 调度服务器与配套命令行客户端 `eucli-as`（MIT 开源，FastWindow v5 `service-app`，双二进制物理拆离、零外部运行服务依赖）。
 
 **职责边界**
 - **微内核调度中心**：核心服务器彻底不内置具体 Agent 或第三方协议（如 ACP、各家私有 CLI/SDK），仅通过标准化的子进程管道中央插件协议托管外部独立插件，统一负责会话生命周期、历史恢复、多模态图片附件、运行中插话、权限审批、表单提问、SQLite WAL 持久化、SSE 断点续传与静态插件商店激活流水线。
@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | [中央插件协议规范](docs/plugin-protocol.md) | 独立进程插件清单、托管策略、前置数据迁移与 NDJSON 控制通道唯一契约 | 开发、调试外部 Agent 适配插件或核对中央协议消息时 |
 | [插件商店与激活流水线](docs/plugin-store.md) | 离线 ZIP 导入、静态 JSON 索引直读校验、原子切换与崩溃回滚规则 | 接入插件商店索引、排查安装/更新回滚或导入校验时 |
-| [服务端说明](docs/server.md) | 配置优先级、Bearer 鉴权与密钥画像、HTTP/SSE 接口全景与能力门控边界 | 部署、配置或通过 REST/SSE 接入调度服务端时 |
+| [服务端说明](docs/server.md) | FastWindow `service-app` 托管身份、配置优先级、Bearer 鉴权与服务画像、HTTP/SSE 接口全景与能力门控边界 | 部署、配置或通过 REST/SSE 接入调度服务端时 |
 | [客户端 CLI (`eucli-as`)](docs/cli.md) | 纯显式连接配置、JSON/NDJSON 输出约定与插件/会话/交互命令分组 | 使用脚本或 AI 通过 `eucli-as` 管理插件与调度会话时 |
 | [数据存储与版本化迁移](docs/data-migration.md) | SQLite WAL 架构版本检查、旧版自动备份迁移（`v1 → v2`）与插件数据自治边界 | 升级既有数据目录或演进本体持久化结构时 |
 | [构建与测试](docs/development.md) | 双二进制编译、统一测试与治理门禁及三平台云端 CI 入口 | 本地编译、调试或验证代码改动时 |
@@ -53,7 +53,25 @@
 | [功能正确性 (`verify-functional`)](.dev-tools/cmd/verify-functional/README.md) | 调度会话与协议契约、异常分支、历史回归与属性/模糊测试 | 运行查看指引；就地替换为真实验证 |
 | [服务启动与鉴权 (`verify-service-auth`)](.dev-tools/cmd/verify-service-auth/README.md) | 调度服务端冷启动与 Bearer 鉴权访问隔离 | 运行查看指引；就地替换为真实验证 |
 | [数据迁移与恢复 (`verify-data-migration`)](.dev-tools/cmd/verify-data-migration/README.md) | SQLite WAL、服务画像与客户端配置跨版本升级与故障恢复 | 运行查看指引；就地替换为真实验证 |
-| [子进程安全与进程树 (`verify-subprocess-safety`)](.dev-tools/cmd/verify-subprocess-safety/README.md) | ACP Agent 子进程输出限流与整棵进程树清理 | 运行查看指引；就地替换为真实验证 |
+| [子进程安全与进程树 (`verify-subprocess-safety`)](.dev-tools/cmd/verify-subprocess-safety/README.md) | 外部插件子进程输出限流与整棵进程树清理 | 运行查看指引；就地替换为真实验证 |
 | [安全策略判定 (`verify-security-policy`)](.dev-tools/cmd/verify-security-policy/README.md) | 权限审批策略与安全边界判定 | 运行查看指引；就地替换为真实验证 |
 | [云端构建缓存互通 (`verify-build-cache`)](.dev-tools/cmd/verify-build-cache/README.md) | Rust Cargo 与 Go 工具链云端构建缓存策略核对 | 运行查看指引；就地落实后摘除占位 |
 | [路径与文件名函数化归口 (`verify-path-centralization`)](.dev-tools/cmd/verify-path-centralization/README.md) | 服务端/客户端配置与数据路径收口（去硬拼接） | 运行查看指引；就地替换为真实验证 |
+
+## 发布（Release）
+
+- **FastWindow 服务端商店应用（默认云端发布）**：由根目录 `fw-app.json`（`type: "service-app"`，`versionSource: "Cargo.toml"`）声明身份，手动触发 [`.github/workflows/release-app.yml`](.github/workflows/release-app.yml)（调用 `eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main`），发布至本仓 GitHub Releases 并自动更新 `eucli-projects/fast-window-plugins-download`：
+
+  ```bash
+  gh workflow run release-app.yml -f dry_run=true   # 预演（不上传、不写远端索引）
+  gh workflow run release-app.yml                   # 正式发布
+  ```
+
+- **`eucli-as` 命令行客户端（默认云端发布）**：由 `.eucli-cli-release/eucli-cli.json`（`versionSource: "Cargo.toml"`）声明三平台产物，手动触发 [`.github/workflows/release-cli.yml`](.github/workflows/release-cli.yml)（调用 `eucli-projects/eucli-cli-release-workflows/.github/workflows/release-cli.yml@main`），发布至本仓 GitHub Releases 并自动更新 `eucli-projects/eucli-cli-release`：
+
+  ```bash
+  gh workflow run release-cli.yml -f dry_run=true   # 预演（不上传、不写远端索引）
+  gh workflow run release-cli.yml                   # 正式发布
+  ```
+
+- **可选本地离线预演**：按需通过 `node <fast-window-release-workflows>/bin/fw-release.mjs app --core <release-workflows> ... --dry-run` 或 `node <eucli-cli-release-workflows>/bin/cli-release.mjs --core <release-workflows> ... --dry-run` 进行本地校验。

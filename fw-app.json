@@ -1,0 +1,22 @@
+{
+  "type": "service-app",
+  "id": "eucli-agent-scheduler",
+  "name": "eucli-agent-scheduler",
+  "description": "插件驱动的中央多 Agent 调度服务端",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "eucli-agent-scheduler.exe",
+    "icon": "assets/icon.svg"
+  },
+  "service": {
+    "ready": {
+      "type": "log",
+      "match": "is ready",
+      "timeoutSeconds": 30
+    },
+    "stop": {
+      "type": "terminate"
+    }
+  },
+  "commands": []
+}

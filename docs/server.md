@@ -2,16 +2,23 @@
 
 # 服务端说明（`eucli-agent-scheduler`）
 
-默认监听 `127.0.0.1:9380`，数据目录默认锚定于 `<可执行文件所在目录>/data`（`package/` 形态取上一级 `data`，存放 `scheduler.db`、`service-profile.json`、`attachments/`、`plugins/` 与 `plugins-data/`）。
+默认监听 `127.0.0.1:9380`，数据目录默认锚定于 `<可执行文件所在目录>/data`（与 FastWindow v5 `service-app` 安装目录 `<apps>/eucli-agent-scheduler/package/data/` 一致，覆盖式更新不会触碰 `data/`；其内存放 `scheduler.db`、`service-profile.json`、`attachments/`、`plugins/` 与 `plugins-data/`）。
+
+## FastWindow v5 托管身份与就绪信号
+
+- **应用清单**：根目录 `fw-app.json` 声明 `type: "service-app"`、`id: "eucli-agent-scheduler"`、`package.windowsExecutable: "eucli-agent-scheduler.exe"`、`package.icon: "assets/icon.svg"`、`service.ready: { type: "log", match: "is ready", timeoutSeconds: 30 }` 与 `service.stop: { type: "terminate" }`，版本号统一以 `Cargo.toml` 为唯一事实源。
+- **就绪判定契约**：服务端仅在 TCP 端口真正绑定成功后输出包含 `is ready` 的标准就绪行（`eucli-agent-scheduler v<version> is ready — listening on http://<addr>`）；端口占用或配置损坏时快速失败且绝不输出该标记。
+- **版本探测**：`eucli-agent-scheduler --version` 输出 `eucli-agent-scheduler <version>` 后直接退出（退出码 `0`），不触碰数据目录。
 
 ## 配置优先级
 
-`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json`（见 [launch/README.md](../launch/README.md)） > 内置默认值。完整环境变量清单（含商店索引源、下载白名单、心跳与交互超时、附件体积上限）与校验规则以 `src/config.rs` 为准。
+- **常规参数**：`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json`（见 [launch/README.md](../launch/README.md)） > 内置默认值。完整环境变量清单（含商店索引源、下载白名单、心跳与交互超时、附件体积上限）与校验规则以 `src/config.rs` 为准。
+- **监听端口与访问密钥**：显式环境变量（`EUCLI_AGENT_SCHEDULER_PORT` / `EUCLI_AGENT_SCHEDULER_API_KEY`） > `launch.local.json`（仅端口） > `<data_dir>/service-profile.json` > 内置默认值（`9380` 与首次自动生成的 64 位随机十六进制密钥）。
 
-## 鉴权与密钥画像
+## 鉴权与服务画像
 
 - `GET /health` 免鉴权；所有 `/v1/*` 路由强制要求 Bearer 鉴权（支持请求头 `Authorization: Bearer <key>` 或查询参数 `?token=<key>` 适配浏览器 SSE）。
-- 密钥加载优先级：显式 `EUCLI_AGENT_SCHEDULER_API_KEY`（写入画像） > 复用 `<data_dir>/service-profile.json` 中已有 `api_key` > 随机生成 64 位十六进制密钥并原子写入画像（Unix 下权限 `0600`）。
+- **标准服务画像（`<data_dir>/service-profile.json`）**：采用 FastWindow 宿主统一契约 `{"port": 9380, "key": "<key>"}`（Unix 下权限 `0600`），可由 FastWindow 宿主直接查看与修改并在重启后生效；若检测到旧版 `api_key` 字段，启动时自动读旧写新迁移为 `key`；若文件 JSON 损坏或端口/密钥非法则直接快速失败，绝不静默覆写。
 
 ## HTTP / SSE 接口全景
 
@@ -32,3 +39,5 @@
   - `GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/stream`（SSE 实时流，支持 `?after_seq=` 与 `Last-Event-ID` 断点续传）
 
 精确请求/响应结构与错误码定义以 `src/api/mod.rs`、`src/api/plugins.rs` 与 `src/api/sessions.rs` 为准。
+
+<!-- edm-dep: fw-app.json @ 000000000000 -->

@@ -1,0 +1,14 @@
+{
+  "id": "eucli-as",
+  "name": "eucli-as",
+  "description": "eucli-agent-scheduler 独立薄命令行客户端（纯显式配置、JSON/NDJSON 输出）",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "eucli-as.exe",
+    "linuxExecutable": "eucli-as",
+    "include": ["README.md", "docs/cli.md"]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}

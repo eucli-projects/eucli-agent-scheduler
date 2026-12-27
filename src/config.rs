@@ -3,6 +3,7 @@ use std::str::FromStr;
 
 use url::{Host, Url};
 
+pub const DEFAULT_PORT: u16 = 9380;
 pub const DEFAULT_ELICITATION_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_PLUGIN_HEARTBEAT_INTERVAL_SECS: u64 = 15;
@@ -25,6 +26,9 @@ pub fn default_plugin_store_allowed_hosts() -> Vec<String> {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
+    /// Explicit port override supplied via environment or `launch.local.json`.
+    /// When `None`, `<data_dir>/service-profile.json` owns the persisted port.
+    pub port_override: Option<u16>,
     pub data_dir: PathBuf,
     pub instance_suffix: Option<String>,
     pub api_key: Option<String>,
@@ -44,10 +48,10 @@ pub fn default_data_dir() -> PathBuf {
     default_data_dir_for_exe(std::env::current_exe().ok().as_deref())
 }
 
-/// Resolves `<instance_root>/data` anchored next to the running executable.
-/// In `package/` layout, the instance root is the parent of `package/`; otherwise
-/// it is the executable's own directory. Falls back to relative `data` when no
-/// usable executable directory is available.
+/// Resolves `<exe_dir>/data` anchored next to the running executable.
+/// Matches FastWindow v5 `service-app` layout (`<apps>/<id>/package/data/service-profile.json`),
+/// where store overlay updates preserve the `data/` directory inside `package/`.
+/// Falls back to relative `data` when no usable executable directory is available.
 pub fn default_data_dir_for_exe(exe_path: Option<&Path>) -> PathBuf {
     let Some(dir) = exe_path
         .and_then(Path::parent)
@@ -55,21 +59,15 @@ pub fn default_data_dir_for_exe(exe_path: Option<&Path>) -> PathBuf {
     else {
         return PathBuf::from("data");
     };
-    let root = if dir.file_name().and_then(|name| name.to_str()) == Some("package") {
-        dir.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(dir)
-    } else {
-        dir
-    };
-    root.join("data")
+    dir.join("data")
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
-            port: 9380,
+            port: DEFAULT_PORT,
+            port_override: None,
             data_dir: default_data_dir(),
             instance_suffix: None,
             api_key: None,
@@ -190,7 +188,8 @@ where
         .map(|v| v.trim().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
-    let port: u16 = match non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_PORT"]) {
+    let port_override: Option<u16> = match non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_PORT"])
+    {
         Some(port_raw) => {
             let parsed: u16 = port_raw
                 .trim()
@@ -199,10 +198,11 @@ where
             if parsed == 0 {
                 return Err("port must be between 1 and 65535".to_string());
             }
-            parsed
+            Some(parsed)
         }
-        None => launch.port.unwrap_or(9380),
+        None => launch.port,
     };
+    let port = port_override.unwrap_or(DEFAULT_PORT);
 
     let data_dir = non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_DATA_DIR"])
         .map(|v| PathBuf::from(v.trim()))
@@ -254,6 +254,7 @@ where
     Ok(ServerConfig {
         host,
         port,
+        port_override,
         data_dir,
         instance_suffix,
         api_key,
@@ -299,6 +300,7 @@ mod tests {
         let cfg = load_with(&[], &exe).unwrap();
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 9380);
+        assert_eq!(cfg.port_override, None);
         assert_eq!(cfg.data_dir, dir.path().join("data"));
         assert_eq!(cfg.instance_suffix, None);
         assert_eq!(cfg.default_elicitation_timeout_secs, 300);
@@ -322,7 +324,7 @@ mod tests {
         );
         assert_eq!(
             default_data_dir_for_exe(Some(packaged)),
-            PathBuf::from("/opt/eucli/data")
+            PathBuf::from("/opt/eucli/package/data")
         );
         assert_eq!(default_data_dir_for_exe(None), PathBuf::from("data"));
         assert_eq!(
@@ -349,6 +351,7 @@ mod tests {
         fs::write(dir.path().join("launch.local.json"), launch_json).unwrap();
         let cfg = load_with(&[], &exe).unwrap();
         assert_eq!(cfg.port, 20401);
+        assert_eq!(cfg.port_override, Some(20401));
         assert_eq!(cfg.data_dir, data_dir);
         assert_eq!(cfg.instance_suffix.as_deref(), Some("001-smoke"));
     }
@@ -393,6 +396,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.host, "0.0.0.0");
         assert_eq!(cfg.port, 9999);
+        assert_eq!(cfg.port_override, Some(9999));
         assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
         assert_eq!(cfg.instance_suffix.as_deref(), Some("direct"));
         assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));

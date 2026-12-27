@@ -1,0 +1,102 @@
+name: Release App
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅构建与离线校验预演（不上传 Release、不写远端索引）'
+        type: boolean
+        required: false
+        default: false
+      force:
+        description: '覆写同版本 Release 资产与索引快照'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-app-eucli-agent-scheduler-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Package Windows App
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-app-windows-x86_64
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release server binary (x86_64-pc-windows-msvc)
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin eucli-agent-scheduler
+
+      - name: Verify server binary and stage raw ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to read [package].version from Cargo.toml"
+          }
+          $version = $Matches[1].Trim()
+          $exe = Resolve-Path "target/x86_64-pc-windows-msvc/release/eucli-agent-scheduler.exe"
+          $verOut = (& $exe --version).Trim()
+          Write-Output "Binary version output: $verOut"
+          if ($verOut -ne "eucli-agent-scheduler $version") {
+            throw "Server binary version mismatch: expected 'eucli-agent-scheduler $version', got '$verOut'"
+          }
+
+          $outDir = Join-Path (Get-Location) "release-raw-artifact"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $zipPath = Join-Path $outDir "eucli-agent-scheduler_${version}_windows-x64.zip"
+          Compress-Archive -Path $exe -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          $item = Get-Item $zipPath
+          if (-not $item -or $item.Length -eq 0) {
+            throw "Failed to create non-empty raw ZIP: $zipPath"
+          }
+          Write-Output "Staged raw app artifact: $zipPath ($($item.Length) bytes)"
+
+      - name: Upload raw Windows app artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: fw-app-raw
+          path: release-raw-artifact
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish FastWindow App Release
+    needs: [build]
+    permissions:
+      contents: write
+    uses: eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main
+    with:
+      app_dir: '.'
+      dry_run: ${{ inputs.dry_run }}
+      force: ${{ inputs.force }}
+    secrets:
+      INDEX_REPO_TOKEN: ${{ secrets.INDEX_REPO_TOKEN }}
