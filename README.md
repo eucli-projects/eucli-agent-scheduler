@@ -8,10 +8,48 @@
 
 ## 导航
 
+### 一、产品与开发文档
+
 | 文档 | 干嘛的 | 什么时候必读 |
 | --- | --- | --- |
 | [服务端说明](docs/server.md) | 环境变量优先级、Bearer 鉴权与密钥画像、`agents.toml` 三级覆盖与 HTTP/SSE 接口边界 | 部署、配置或接入调度服务端 API 时 |
 | [客户端 CLI (`eucli-as`)](docs/cli.md) | 纯显式连接配置优先级、JSON/NDJSON 输出约定与命令入口 | 使用脚本或 AI 通过 `eucli-as` 调度会话时 |
-| [构建与测试](docs/development.md) | 服务端与客户端编译命令、本地校验及云端 CI 入口 | 本地编译、调试或验证代码改动时 |
+| [构建与测试](docs/development.md) | 服务端与客户端编译命令、统一测试与治理校验及三平台云端 CI 入口 | 本地编译、调试或验证代码改动时 |
 | [启动配置 (`launch/`)](launch/README.md) | 同机多实例隔离标识、数据目录与监听端口配置 | 本机多分支或同时运行多份服务端实例时 |
-| [开发工具 (`.dev-tools/`)](.dev-tools/README.md) | 仓内分支适配器配置说明 | 调整开分支自动生成规则时 |
+
+### 二、开发工具与治理底座（[开发工具总索引](.dev-tools/README.md)）
+
+| 模块 / 工具 | 干嘛的 | 什么时候翻阅 |
+| --- | --- | --- |
+| [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、哨兵目录、零污染守卫、造数引擎、CI 路由与预览原语 | 扩展新验证原子、接入业务造数主题或编写隔离实机工具时 |
+| [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 读取 `eucli-run.json` 顺序编排薄封装动作，防循环依赖并跨平台透传退出码 | 维护组合验证入口或排查动作串行调度时 |
+| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由到 GitHub Actions 云端 CI 并保留 `*-local` 兜底 | 调整云端验证路由、排查未推送拦截或离线兜底时 |
+| [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 测试数据即代码：必备基底 + 主题原子 + 预设 + 冻结故障样本，外部目录注入与安全回收 | 生成确定性隔离数据、扩展业务主题或排查目标目录守卫时 |
+
+### 三、独立验证原子
+
+| 验证原子 | 干嘛的 | 覆盖边界 |
+| --- | --- | --- |
+| [静态文档体检 (`verify-doc-check`)](.dev-tools/cmd/verify-doc-check/README.md) | 封装无状态 `edm` 执行严格文档与一跳直达门禁 | 死链、野文档、一跳深度超限、依赖锚点与临时目录双项负向反证 |
+| [静态密钥扫描 (`verify-secret-scan`)](.dev-tools/cmd/verify-secret-scan/README.md) | 封装 `gitleaks` 执行工作区/暂存区/全量历史脱敏扫描 | `.gitleaks.toml` 官方规则继承校验与运行时合成陷阱负向反证 |
+| [静态代码检查 (`verify-static-lint`)](.dev-tools/cmd/verify-static-lint/README.md) | 统一执行 `gofmt`、`go vet` 与 `golangci-lint`（含配置核验与串行锁保护） | `.dev-tools` Go 模块的编译/类型/广义 Lint 规则门禁 |
+| [单一事实源基线 (`verify-ssot`)](.dev-tools/cmd/verify-ssot/README.md) | 通用基线 + 模板提示：自动核对现存根清单版本一致性并输出单一事实源核查方向 | 多清单版本漂移/畸形清单拦截与 `template_baseline` 定制引导 |
+| [多栈 Lint 配置基线 (`verify-lint-baseline`)](.dev-tools/cmd/verify-lint-baseline/README.md) | 通用基线 + 模板提示：递归扫描并核对 `Cargo.toml` 等严格 Lint 基线（`LINT-09`） | Rust Clippy 反敷衍与复杂度基线核验及定制引导 |
+| [硬编码超时反模式基线 (`verify-timeout-baseline`)](.dev-tools/cmd/verify-timeout-baseline/README.md) | 通用基线 + 模板提示：全仓扫描非测试 Go 与 JS/TS 硬编码超时（`AP-01`） | 硬编码超时字面量拦截与跨语言超时定制引导 |
+| [测试体系元自检 (`verify-test-system`)](.dev-tools/cmd/verify-test-system/README.md) | 校验仓库测试与治理体系自身是否遵守全部技术栈无关硬性规范 | 导入隔离、配置基线、`CI-01`/`CI-02`、单文件上限 `SIZE-01`、模板印记与洁净度 |
+| [隔离与进程树自检 (`verify-isolation`)](.dev-tools/cmd/verify-isolation/README.md) | 以真实独立探针二进制验证多实例隔离与零污染契约 | 并发端口/数据隔离、锁与端口冲突拒绝、参数优先级、孙进程清零与零污染 |
+| [测试数据端到端验收 (`verify-testdata`)](.dev-tools/cmd/verify-testdata/README.md) | 校验 `eucli-testdata` 全生命周期与确定性指纹契约 | 逐字节确定性、防重追加、非法/受保护目录拒绝、安全回收与源码树零污染 |
+| [可复现构建验收 (`verify-repro-build`)](.dev-tools/cmd/verify-repro-build/README.md) | 双独立临时目录与独立缓存下核验产物逐字节一致 | Go 静态可复现编译、通用命令产物/归档差异定位与工作区零污染 |
+| [性能基准验收 (`verify-benchmark`)](.dev-tools/cmd/verify-benchmark/README.md) | 预热加多轮采样的中位数/P95 性能门禁原子 | 内置自基准与外部命令基准、绝对阈值与基线 JSON 回归退化双重门禁 |
+
+### 四、本仓按仓定制占位入口
+
+| 占位入口 | 对应场景 | 处理方式 |
+| --- | --- | --- |
+| [功能正确性 (`verify-functional`)](.dev-tools/cmd/verify-functional/README.md) | 调度会话与协议契约、异常分支、历史回归与属性/模糊测试 | 运行查看指引；就地替换为真实验证 |
+| [服务启动与鉴权 (`verify-service-auth`)](.dev-tools/cmd/verify-service-auth/README.md) | 调度服务端冷启动与 Bearer 鉴权访问隔离 | 运行查看指引；就地替换为真实验证 |
+| [数据迁移与恢复 (`verify-data-migration`)](.dev-tools/cmd/verify-data-migration/README.md) | SQLite WAL、服务画像与客户端配置跨版本升级与故障恢复 | 运行查看指引；就地替换为真实验证 |
+| [子进程安全与进程树 (`verify-subprocess-safety`)](.dev-tools/cmd/verify-subprocess-safety/README.md) | ACP Agent 子进程输出限流与整棵进程树清理 | 运行查看指引；就地替换为真实验证 |
+| [安全策略判定 (`verify-security-policy`)](.dev-tools/cmd/verify-security-policy/README.md) | 权限审批策略与安全边界判定 | 运行查看指引；就地替换为真实验证 |
+| [云端构建缓存互通 (`verify-build-cache`)](.dev-tools/cmd/verify-build-cache/README.md) | Rust Cargo 与 Go 工具链云端构建缓存策略核对 | 运行查看指引；就地落实后摘除占位 |
+| [路径与文件名函数化归口 (`verify-path-centralization`)](.dev-tools/cmd/verify-path-centralization/README.md) | 服务端/客户端配置与数据路径收口（去硬拼接） | 运行查看指引；就地替换为真实验证 |

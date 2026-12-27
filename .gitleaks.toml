@@ -1,0 +1,33 @@
+# 通用静态密钥扫描基线（与 eucli-repo-base / eucli-test-base 对齐）。
+#
+# 显式继承 gitleaks 官方默认规则集，源码、测试与 Git 历史统一复用上游高置信度规则；
+# 严禁将测试目录整体加入白名单。路径正则统一使用 [\\/]，兼容 Windows 与 Git 路径。
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "仅排除通用临时缓存、Rust 构建输出目录与非文本编译产物；测试目录永不整体排除。"
+paths = [
+  # 通用临时与缓存目录
+  '''(?:^|[\\/])\.tmp[\\/]''',
+  '''(?:^|[\\/])\.cache[\\/]''',
+
+  # Rust 构建产物目录（与 .gitignore 的 /target 对齐）
+  '''(?:^|[\\/])target[\\/]''',
+
+  # 非文本二进制产物
+  '''(?i)\.exe$''',
+  '''(?i)\.dll$''',
+  '''(?i)\.pdb$''',
+]
+
+[[allowlists]]
+description = "仅排除历史提交 9381d6998a2c 中单元测试使用的合成占位假值 scheduler-key-0001（非真实凭据，已在后续重构移除）。"
+condition = "AND"
+commits = [
+  "9381d6998a2c3d3cfa9fdeb2d8ea6ffc87274bde",
+]
+regexes = [
+  '''scheduler-key-0001''',
+]
