@@ -480,7 +480,87 @@ mod tests {
     }
 
     #[test]
-    fn event_classifiers_handle_terminal_and_waiting_states() {
+    fn event_classifiers_handle_terminal_states() {
+        let started = sample_event(
+            1,
+            None,
+            EventBody::SessionStarted {
+                plugin_id: "mock-plugin".to_string(),
+                cwd: "/tmp".to_string(),
+                external_session_id: None,
+                plugin_version: Some("0.1.0".to_string()),
+                pid: Some(123),
+            },
+        );
+        let finished_t1 = sample_event(
+            5,
+            Some(1),
+            EventBody::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            },
+        );
+        let failed_t2 = sample_event(
+            6,
+            Some(2),
+            EventBody::TurnFailed {
+                error: "boom".to_string(),
+                retryable: false,
+            },
+        );
+        let stopped = sample_event(
+            7,
+            None,
+            EventBody::SessionStopped {
+                reason: "done".to_string(),
+            },
+        );
+        let session_err = sample_event(
+            8,
+            None,
+            EventBody::SessionError {
+                error: "fatal".to_string(),
+            },
+        );
+
+        assert!(!is_turn_terminal(&started));
+        assert!(is_turn_terminal(&finished_t1));
+        assert!(is_turn_terminal(&failed_t2));
+        assert!(is_turn_terminal(&stopped));
+        assert!(is_turn_terminal(&session_err));
+
+        assert!(!is_session_terminal(&finished_t1));
+        assert!(is_session_terminal(&stopped));
+        assert!(is_session_terminal(&session_err));
+
+        assert_eq!(
+            classify_turn_event(&finished_t1, 1),
+            TurnEventDisposition::Completed
+        );
+        assert_eq!(
+            classify_turn_event(&finished_t1, 2),
+            TurnEventDisposition::Continue
+        );
+        assert_eq!(
+            classify_turn_event(&failed_t2, 2),
+            TurnEventDisposition::Failed
+        );
+        assert_eq!(
+            classify_turn_event(&failed_t2, 1),
+            TurnEventDisposition::Continue
+        );
+        assert_eq!(
+            classify_turn_event(&stopped, 1),
+            TurnEventDisposition::Failed
+        );
+        assert_eq!(
+            classify_turn_event(&session_err, 1),
+            TurnEventDisposition::Failed
+        );
+    }
+
+    #[test]
+    fn event_classifiers_handle_waiting_states() {
         let started = sample_event(
             1,
             None,
@@ -524,49 +604,10 @@ mod tests {
                 reason: None,
             },
         );
-        let finished_t1 = sample_event(
-            5,
-            Some(1),
-            EventBody::TurnFinished {
-                stop_reason: StopReason::EndTurn,
-                usage: Usage::default(),
-            },
-        );
-        let failed_t2 = sample_event(
-            6,
-            Some(2),
-            EventBody::TurnFailed {
-                error: "boom".to_string(),
-                retryable: false,
-            },
-        );
-        let stopped = sample_event(
-            7,
-            None,
-            EventBody::SessionStopped {
-                reason: "done".to_string(),
-            },
-        );
-        let session_err = sample_event(
-            8,
-            None,
-            EventBody::SessionError {
-                error: "fatal".to_string(),
-            },
-        );
 
-        assert!(!is_turn_terminal(&started));
         assert!(!is_turn_terminal(&perm));
         assert!(!is_turn_terminal(&elic));
         assert!(!is_turn_terminal(&elic_resolved));
-        assert!(is_turn_terminal(&finished_t1));
-        assert!(is_turn_terminal(&failed_t2));
-        assert!(is_turn_terminal(&stopped));
-        assert!(is_turn_terminal(&session_err));
-
-        assert!(!is_session_terminal(&finished_t1));
-        assert!(is_session_terminal(&stopped));
-        assert!(is_session_terminal(&session_err));
 
         assert_eq!(waiting_state(&started), None);
         assert_eq!(waiting_state(&perm), Some(SessionState::WaitingPermission));
@@ -591,30 +632,6 @@ mod tests {
         assert_eq!(
             classify_turn_event(&elic, 2),
             TurnEventDisposition::Continue
-        );
-        assert_eq!(
-            classify_turn_event(&finished_t1, 1),
-            TurnEventDisposition::Completed
-        );
-        assert_eq!(
-            classify_turn_event(&finished_t1, 2),
-            TurnEventDisposition::Continue
-        );
-        assert_eq!(
-            classify_turn_event(&failed_t2, 2),
-            TurnEventDisposition::Failed
-        );
-        assert_eq!(
-            classify_turn_event(&failed_t2, 1),
-            TurnEventDisposition::Continue
-        );
-        assert_eq!(
-            classify_turn_event(&stopped, 1),
-            TurnEventDisposition::Failed
-        );
-        assert_eq!(
-            classify_turn_event(&session_err, 1),
-            TurnEventDisposition::Failed
         );
     }
 }

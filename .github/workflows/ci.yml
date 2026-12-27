@@ -32,18 +32,26 @@ jobs:
             os: windows-latest
             server_bin: eucli-agent-scheduler.exe
             cli_bin: eucli-as.exe
+            gitleaks_arch: windows_x64
+            edm_asset: edm.exe
           - platform: linux-x86_64
             os: ubuntu-latest
             server_bin: eucli-agent-scheduler
             cli_bin: eucli-as
+            gitleaks_arch: linux_x64
+            edm_asset: edm-linux-x86_64
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             server_bin: eucli-agent-scheduler
             cli_bin: eucli-as
+            gitleaks_arch: linux_arm64
+            edm_asset: edm-linux-aarch64
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for secret scan & doc anchors)
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -61,14 +69,119 @@ jobs:
         with:
           key: ${{ matrix.platform }}
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: .dev-tools/go.mod
 
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          install-only: true
 
-      - name: Run tests
-        run: cargo test --locked
+      - name: Install verified gitleaks (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_ARCH: ${{ matrix.gitleaks_arch }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_${GITLEAKS_ARCH}.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -fsSL "${base}/${archive}" -o "${tmp_dir}/${archive}"
+          curl -fsSL "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o "${tmp_dir}/checksums.txt"
+          expected="$(awk -v f="${archive}" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${tmp_dir}/checksums.txt")"
+          test -n "$expected"
+          actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          bin_dir="${RUNNER_TEMP}/gitleaks-bin"
+          mkdir -p "$bin_dir"
+          tar -xzf "${tmp_dir}/${archive}" -C "$bin_dir" gitleaks
+          chmod 0755 "${bin_dir}/gitleaks"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
+      - name: Install verified gitleaks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_ARCH: ${{ matrix.gitleaks_arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "gitleaks-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $ver = $env:GITLEAKS_VERSION
+          $archive = "gitleaks_${ver}_$($env:GITLEAKS_ARCH).zip"
+          $base = "https://github.com/gitleaks/gitleaks/releases/download/v${ver}"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest -Uri "$base/gitleaks_${ver}_checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+          $line = Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { $_ -match "\s+\*?$archive$" } | Select-Object -First 1
+          if (-not $line) { throw "Missing checksum for $archive" }
+          $expected = ($line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $archive)).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Checksum mismatch for $archive" }
+          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $tmp -Force
+          $binDir = Join-Path $env:RUNNER_TEMP "gitleaks-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path (Join-Path $tmp "gitleaks.exe") -Destination (Join-Path $binDir "gitleaks.exe") -Force
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install verified edm (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EDM_ASSET: ${{ matrix.edm_asset }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          base="https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
+          asset="${EDM_ASSET}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+          expected="$(awk -v f="${asset}" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${tmp_dir}/SHA256SUMS.txt")"
+          test -n "$expected"
+          curl -fsSL "${base}/${asset}" -o "${tmp_dir}/${asset}"
+          actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          bin_dir="${RUNNER_TEMP}/edm-bin"
+          mkdir -p "$bin_dir"
+          install -m 0755 "${tmp_dir}/${asset}" "${bin_dir}/edm"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
+      - name: Install verified edm (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EDM_ASSET: ${{ matrix.edm_asset }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "edm-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $base = "https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
+          $asset = $env:EDM_ASSET
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
+          $line = Get-Content (Join-Path $tmp "SHA256SUMS.txt") | Where-Object { $_ -match "\s+\*?$asset$" } | Select-Object -First 1
+          if (-not $line) { throw "Missing $asset in SHA256SUMS.txt" }
+          $expected = ($line -split '\s+')[0].ToLowerInvariant()
+          $outPath = Join-Path $tmp $asset
+          Invoke-WebRequest -Uri "$base/$asset" -OutFile $outPath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $outPath).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Checksum mismatch for $asset" }
+          $binDir = Join-Path $env:RUNNER_TEMP "edm-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path $outPath -Destination (Join-Path $binDir "edm.exe") -Force
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run unified verification (verify-all-local)
+        run: go -C .dev-tools run ./cmd/run-actions --root .. verify-all-local
+
+      - name: Run Go race detector (Linux)
+        if: runner.os == 'Linux'
+        run: go -C .dev-tools test -race -count=1 ./...
 
       - name: Build release binaries
         run: cargo build --locked --release --bin eucli-agent-scheduler --bin eucli-as

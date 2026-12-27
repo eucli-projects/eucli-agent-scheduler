@@ -1,0 +1,60 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - unused
+    - ineffassign
+    - bodyclose
+    - nilerr
+    - errorlint
+    - unconvert
+    - misspell
+    - nestif
+    - gocognit
+    - depguard
+    - forbidigo
+  settings:
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1000"
+        - "-ST1003"
+        - "-ST1005"
+        - "-ST1016"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+    nestif:
+      min-complexity: 6
+    gocognit:
+      min-complexity: 35
+    depguard:
+      rules:
+        isolate-sibling-cmds:
+          list-mode: lax
+          files:
+            - "$all"
+          deny:
+            - pkg: "eucli-test-base-devtools/cmd/"
+              desc: "禁止同级命令/验证原子互相导入；公共逻辑须抽离至 .dev-tools/common/"
+    forbidigo:
+      forbid:
+        - pattern: '^time\.Sleep$'
+          msg: "禁止用 time.Sleep 掩盖时序问题；请改用事件通知，或 context + time.NewTimer 实现可取消等待"
+
+  exclusions:
+    rules:
+      - path: '(_test\.go|/testdata/|\\testdata\\)'
+        linters:
+          - gocognit
+          - nestif
+          - forbidigo
+          - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

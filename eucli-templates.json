@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "templates": {
+    "eucli-repo-base": "0.1.0",
+    "eucli-test-base": "0.8.0"
+  }
+}
