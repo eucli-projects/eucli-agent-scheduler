@@ -8,6 +8,7 @@ pub const DEFAULT_ELICITATION_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_PLUGIN_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_PLUGIN_HEARTBEAT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_PLUGIN_STORE_INDEX_URL: &str = "https://raw.githubusercontent.com/eucli-projects/eucli-agent-scheduler-plugins/main/registry/index.json";
 pub const DEFAULT_PLUGIN_STORE_ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -76,7 +77,7 @@ impl Default for ServerConfig {
             default_permission_timeout_secs: 300,
             default_elicitation_timeout_secs: DEFAULT_ELICITATION_TIMEOUT_SECS,
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
-            plugin_store_index_url: None,
+            plugin_store_index_url: Some(DEFAULT_PLUGIN_STORE_INDEX_URL.to_string()),
             plugin_store_allowed_hosts: default_plugin_store_allowed_hosts(),
             plugin_heartbeat_interval_secs: DEFAULT_PLUGIN_HEARTBEAT_INTERVAL_SECS,
             plugin_heartbeat_timeout_secs: DEFAULT_PLUGIN_HEARTBEAT_TIMEOUT_SECS,
@@ -137,9 +138,15 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let Some(raw) = non_empty_env(get_env, &[key]) else {
-        return Ok(None);
+        return Ok(Some(DEFAULT_PLUGIN_STORE_INDEX_URL.to_string()));
     };
     let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(None);
+    }
     let parsed = Url::parse(trimmed).map_err(|err| format!("invalid {key} '{raw}': {err}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(format!(
@@ -305,13 +312,27 @@ mod tests {
         assert_eq!(cfg.instance_suffix, None);
         assert_eq!(cfg.default_elicitation_timeout_secs, 300);
         assert_eq!(cfg.max_attachment_bytes, 10 * 1024 * 1024);
-        assert_eq!(cfg.plugin_store_index_url, None);
+        assert_eq!(
+            cfg.plugin_store_index_url.as_deref(),
+            Some(DEFAULT_PLUGIN_STORE_INDEX_URL)
+        );
         assert_eq!(
             cfg.plugin_store_allowed_hosts,
             default_plugin_store_allowed_hosts()
         );
         assert_eq!(cfg.plugin_heartbeat_interval_secs, 15);
         assert_eq!(cfg.plugin_heartbeat_timeout_secs, 10);
+    }
+
+    #[test]
+    fn store_index_url_supports_explicit_disable() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("eucli-agent-scheduler");
+        for sentinel in ["none", "OFF", "Disabled"] {
+            let cfg =
+                load_with(&[("EUCLI_AGENT_SCHEDULER_STORE_INDEX_URL", sentinel)], &exe).unwrap();
+            assert_eq!(cfg.plugin_store_index_url, None);
+        }
     }
 
     #[test]

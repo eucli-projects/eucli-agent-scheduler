@@ -108,6 +108,16 @@ pub struct BinarySpec {
     pub path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCompatibilitySpec {
+    pub target: String,
+    pub protocol: String,
+    pub verified_version: String,
+    pub tested_range: String,
+    pub policy: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
@@ -122,6 +132,8 @@ pub struct PluginManifest {
     pub binaries: Vec<BinarySpec>,
     #[serde(default)]
     pub capabilities: PluginCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_compatibility: Option<UpstreamCompatibilitySpec>,
     #[serde(default)]
     pub config_schema: Option<Value>,
 }
@@ -254,8 +266,35 @@ pub fn validate_manifest(
         )));
     }
     validate_manifest_binaries(&manifest.binaries)?;
+    if let Some(upstream) = &manifest.upstream_compatibility {
+        validate_upstream_compatibility(upstream)?;
+    }
     if let Some(schema) = &manifest.config_schema {
         validate_schema_and_values(schema, None)?;
+    }
+    Ok(())
+}
+
+fn validate_upstream_compatibility(spec: &UpstreamCompatibilitySpec) -> Result<(), ManifestError> {
+    for (field, value) in [
+        ("upstreamCompatibility.target", spec.target.as_str()),
+        ("upstreamCompatibility.protocol", spec.protocol.as_str()),
+        (
+            "upstreamCompatibility.verifiedVersion",
+            spec.verified_version.as_str(),
+        ),
+        (
+            "upstreamCompatibility.testedRange",
+            spec.tested_range.as_str(),
+        ),
+        ("upstreamCompatibility.policy", spec.policy.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(ManifestError::InvalidManifestField {
+                field,
+                reason: "must not be empty".into(),
+            });
+        }
     }
     Ok(())
 }
@@ -555,6 +594,35 @@ mod tests {
             serde_json::from_str::<PluginCurrentRecord>(&cj).unwrap(),
             cur
         );
+
+        let mut with_upstream = sample();
+        with_upstream.upstream_compatibility = Some(UpstreamCompatibilitySpec {
+            target: "antigravity-cli".into(),
+            protocol: "agy-acp-v1".into(),
+            verified_version: "1.6.4".into(),
+            tested_range: ">=1.6.0, <1.7.0".into(),
+            policy: "warn-on-untested".into(),
+        });
+        validate_manifest(&with_upstream, "0.2.1").unwrap();
+        let uj = serde_json::to_string(&with_upstream).unwrap();
+        assert!(uj.contains(r#""upstreamCompatibility""#));
+        assert_eq!(
+            serde_json::from_str::<PluginManifest>(&uj).unwrap(),
+            with_upstream
+        );
+
+        with_upstream
+            .upstream_compatibility
+            .as_mut()
+            .unwrap()
+            .policy = "   ".into();
+        assert!(matches!(
+            validate_manifest(&with_upstream, "0.2.1"),
+            Err(E::InvalidManifestField {
+                field: "upstreamCompatibility.policy",
+                ..
+            })
+        ));
     }
 
     #[test]

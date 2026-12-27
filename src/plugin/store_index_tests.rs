@@ -30,6 +30,7 @@ fn mk_ver(
         scheduler_compatibility: compat.into(),
         protocol_version: pv,
         capabilities: PluginCapabilities::default(),
+        upstream_compatibility: None,
         artifacts: arts,
     }
 }
@@ -344,4 +345,54 @@ async fn unreachable_or_corrupt_index_preserves_cache_and_exposes_error() {
         Some(cache),
     );
     assert_eq!(reloaded.cached_catalog().unwrap(), first);
+}
+
+#[test]
+fn parses_official_store_catalog_with_upstream_compatibility() {
+    let raw = r#"{
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-27T21:20:25Z",
+        "plugins": [
+            {
+                "id": "codex",
+                "name": "Codex Native App-Server Plugin",
+                "description": "First-party Codex plugin",
+                "homepage": "https://github.com/eucli-projects/eucli-agent-scheduler-plugins/tree/main/plugins/codex",
+                "versions": [
+                    {
+                        "version": "0.1.0",
+                        "publishedAt": "2026-12-27T21:20:25Z",
+                        "schedulerCompatibility": ">=0.2.0, <1.0.0",
+                        "protocolVersion": 1,
+                        "capabilities": { "resume": true, "steering": true },
+                        "upstreamCompatibility": {
+                            "target": "codex-cli",
+                            "protocol": "codex-app-server-v2",
+                            "verifiedVersion": "0.172.0",
+                            "testedRange": ">=0.172.0, <0.173.0",
+                            "policy": "warn-on-untested"
+                        },
+                        "artifacts": [
+                            {
+                                "os": "windows",
+                                "arch": "x86_64",
+                                "url": "https://github.com/eucli-projects/eucli-agent-scheduler-plugins/releases/download/codex-v0.1.0/codex-0.1.0-windows-x86_64.zip",
+                                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "sizeBytes": 123456
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let catalog: StoreCatalog = serde_json::from_str(raw).unwrap();
+    validate_catalog(&catalog).unwrap();
+    let upstream = catalog.plugins[0].versions[0]
+        .upstream_compatibility
+        .as_ref()
+        .expect("upstreamCompatibility must be preserved");
+    assert_eq!(upstream.target, "codex-cli");
+    assert_eq!(upstream.verified_version, "0.172.0");
+    assert_eq!(upstream.policy, "warn-on-untested");
 }

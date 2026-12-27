@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::plugin::manifest::{
     PLUGIN_PROTOCOL_VERSION, PluginCapabilities, SUPPORTED_ARCHES, SUPPORTED_OSES,
-    validate_plugin_id,
+    UpstreamCompatibilitySpec, validate_plugin_id,
 };
 
 pub const STORE_CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -118,6 +118,8 @@ pub struct StorePluginVersion {
     pub protocol_version: u32,
     #[serde(default)]
     pub capabilities: PluginCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_compatibility: Option<UpstreamCompatibilitySpec>,
     pub artifacts: Vec<StoreArtifact>,
 }
 

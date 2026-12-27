@@ -66,6 +66,7 @@ fn sample_manifest(id: &str, hosting: HostingSpec, config_schema: Option<Value>)
             plan: true,
             usage: true,
         },
+        upstream_compatibility: None,
         config_schema,
     }
 }
