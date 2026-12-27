@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -19,6 +20,7 @@ pub enum SessionState {
     Idle,
     Running,
     WaitingPermission,
+    WaitingInput,
     Stopping,
     Stopped,
     Error,
@@ -31,6 +33,7 @@ impl SessionState {
             Self::Idle => "idle",
             Self::Running => "running",
             Self::WaitingPermission => "waiting_permission",
+            Self::WaitingInput => "waiting_input",
             Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Error => "error",
@@ -61,6 +64,7 @@ impl FromStr for SessionState {
             "idle" => Ok(Self::Idle),
             "running" => Ok(Self::Running),
             "waiting_permission" => Ok(Self::WaitingPermission),
+            "waiting_input" => Ok(Self::WaitingInput),
             "stopping" => Ok(Self::Stopping),
             "stopped" => Ok(Self::Stopped),
             "error" => Ok(Self::Error),
@@ -144,27 +148,13 @@ impl Usage {
     }
 
     pub fn merge(&mut self, other: &Usage) {
-        if other.input_tokens.is_some() {
-            self.input_tokens = other.input_tokens;
-        }
-        if other.output_tokens.is_some() {
-            self.output_tokens = other.output_tokens;
-        }
-        if other.cached_input_tokens.is_some() {
-            self.cached_input_tokens = other.cached_input_tokens;
-        }
-        if other.total_tokens.is_some() {
-            self.total_tokens = other.total_tokens;
-        }
-        if other.context_used.is_some() {
-            self.context_used = other.context_used;
-        }
-        if other.context_size.is_some() {
-            self.context_size = other.context_size;
-        }
-        if other.cost_usd.is_some() {
-            self.cost_usd = other.cost_usd;
-        }
+        self.input_tokens = other.input_tokens.or(self.input_tokens);
+        self.output_tokens = other.output_tokens.or(self.output_tokens);
+        self.cached_input_tokens = other.cached_input_tokens.or(self.cached_input_tokens);
+        self.total_tokens = other.total_tokens.or(self.total_tokens);
+        self.context_used = other.context_used.or(self.context_used);
+        self.context_size = other.context_size.or(self.context_size);
+        self.cost_usd = other.cost_usd.or(self.cost_usd);
     }
 }
 
@@ -214,6 +204,243 @@ pub struct ActiveTool {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptInputBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        mime_type: String,
+        data_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+    ImageAttachment {
+        attachment_id: String,
+    },
+    Resource {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StoredContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        attachment_id: String,
+        mime_type: String,
+        size_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+    Resource {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionCategory {
+    Model,
+    Effort,
+    Mode,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionType {
+    Select,
+    Boolean,
+    String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionChoice {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptionDescriptor {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub category: OptionCategory,
+    pub option_type: OptionType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<OptionChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationFieldKind {
+    Text,
+    Select,
+    MultiSelect,
+    Boolean,
+    Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElicitationFieldOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationField {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub kind: ElicitationFieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ElicitationFieldOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingElicitationInfo {
+    pub request_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<ElicitationField>,
+    pub requested_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationStatus {
+    Submitted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElicitationSubmission {
+    pub status: ElicitationStatus,
+    #[serde(default)]
+    pub answers: BTreeMap<String, Value>,
+}
+
+impl PendingElicitationInfo {
+    /// Validates a caller's elicitation response against this form schema.
+    pub fn validate_submission(&self, sub: &ElicitationSubmission) -> Result<(), String> {
+        if sub.status == ElicitationStatus::Cancelled {
+            return Ok(());
+        }
+
+        let declared: HashMap<&str, &ElicitationField> = self
+            .fields
+            .iter()
+            .map(|field| (field.id.as_str(), field))
+            .collect();
+
+        for key in sub.answers.keys() {
+            if !declared.contains_key(key.as_str()) {
+                return Err(format!("unknown elicitation field '{key}'"));
+            }
+        }
+
+        for field in &self.fields {
+            let value = match sub.answers.get(&field.id) {
+                None | Some(Value::Null) => {
+                    if field.required {
+                        return Err(format!("missing required elicitation field '{}'", field.id));
+                    }
+                    continue;
+                }
+                Some(v) => v,
+            };
+
+            validate_field_value(field, value)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_field_value(field: &ElicitationField, value: &Value) -> Result<(), String> {
+    let id = &field.id;
+    let has_option = |choice: &str| {
+        field.options.is_empty() || field.options.iter().any(|opt| opt.value == choice)
+    };
+    match field.kind {
+        ElicitationFieldKind::Text => {
+            if !value.is_string() {
+                return Err(format!("field '{id}' expects a string"));
+            }
+        }
+        ElicitationFieldKind::Select => {
+            let choice = value
+                .as_str()
+                .ok_or_else(|| format!("field '{id}' expects a string selection"))?;
+            if !has_option(choice) {
+                return Err(format!("field '{id}' has undeclared option '{choice}'"));
+            }
+        }
+        ElicitationFieldKind::MultiSelect => {
+            let items = value
+                .as_array()
+                .ok_or_else(|| format!("field '{id}' expects a string array"))?;
+            for item in items {
+                let choice = item
+                    .as_str()
+                    .ok_or_else(|| format!("field '{id}' expects string array entries"))?;
+                if !has_option(choice) {
+                    return Err(format!("field '{id}' has undeclared option '{choice}'"));
+                }
+            }
+        }
+        ElicitationFieldKind::Boolean => {
+            if !value.is_boolean() {
+                return Err(format!("field '{id}' expects a boolean"));
+            }
+        }
+        ElicitationFieldKind::Number => {
+            if !value.is_number() {
+                return Err(format!("field '{id}' expects a number"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerOutcome {
+    Injected,
+    Queued,
+    Rejected,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub v: u32,
@@ -233,17 +460,50 @@ pub struct Event {
 pub enum EventBody {
     #[serde(rename = "session.started")]
     SessionStarted {
-        agent: String,
+        #[serde(alias = "agent")]
+        plugin_id: String,
         cwd: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        adapter: Option<String>,
+        #[serde(
+            alias = "agent_session_id",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        external_session_id: Option<String>,
+        #[serde(alias = "adapter", default, skip_serializing_if = "Option::is_none")]
+        plugin_version: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pid: Option<u32>,
     },
+    #[serde(rename = "session.resumed")]
+    SessionResumed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_session_id: Option<String>,
+        resumed_from_seq: u64,
+    },
+    #[serde(rename = "prompt.received")]
+    PromptReceived {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<StoredContentBlock>,
+    },
     #[serde(rename = "turn.started")]
-    TurnStarted { prompt: String },
+    TurnStarted {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<StoredContentBlock>,
+    },
+    #[serde(rename = "steer.submitted")]
+    SteerSubmitted {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<StoredContentBlock>,
+    },
+    #[serde(rename = "steer.applied")]
+    SteerApplied {
+        outcome: SteerOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "message.delta")]
     MessageDelta { text: String },
     #[serde(rename = "thought.delta")]
@@ -305,10 +565,32 @@ pub enum EventBody {
         allow: bool,
         by: String,
     },
+    #[serde(rename = "elicitation.pending")]
+    ElicitationPending {
+        request_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        fields: Vec<ElicitationField>,
+        expires_at: String,
+    },
+    #[serde(rename = "elicitation.resolved")]
+    ElicitationResolved {
+        request_id: String,
+        status: ElicitationStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "usage")]
     Usage(Usage),
     #[serde(rename = "config.changed")]
     ConfigChanged { option: String, value: String },
+    #[serde(rename = "options.updated")]
+    OptionsUpdated {
+        #[serde(default)]
+        options: Vec<OptionDescriptor>,
+    },
     #[serde(rename = "turn.finished")]
     TurnFinished {
         stop_reason: StopReason,
@@ -333,7 +615,11 @@ impl EventBody {
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::SessionStarted { .. } => "session.started",
+            Self::SessionResumed { .. } => "session.resumed",
+            Self::PromptReceived { .. } => "prompt.received",
             Self::TurnStarted { .. } => "turn.started",
+            Self::SteerSubmitted { .. } => "steer.submitted",
+            Self::SteerApplied { .. } => "steer.applied",
             Self::MessageDelta { .. } => "message.delta",
             Self::ThoughtDelta { .. } => "thought.delta",
             Self::Message { .. } => "message",
@@ -343,8 +629,11 @@ impl EventBody {
             Self::Plan { .. } => "plan",
             Self::PermissionRequested { .. } => "permission.requested",
             Self::PermissionAnswered { .. } => "permission.answered",
+            Self::ElicitationPending { .. } => "elicitation.pending",
+            Self::ElicitationResolved { .. } => "elicitation.resolved",
             Self::Usage(_) => "usage",
             Self::ConfigChanged { .. } => "config.changed",
+            Self::OptionsUpdated { .. } => "options.updated",
             Self::TurnFinished { .. } => "turn.finished",
             Self::TurnFailed { .. } => "turn.failed",
             Self::SessionNotice { .. } => "session.notice",
@@ -368,6 +657,10 @@ pub struct ProgressSnapshot {
     pub plan: Vec<PlanEntry>,
     #[serde(default)]
     pub pending_permissions: Vec<PendingPermissionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_elicitation: Option<PendingElicitationInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<OptionDescriptor>,
     #[serde(default)]
     pub usage: Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +680,8 @@ impl Default for ProgressSnapshot {
             active_tools: Vec::new(),
             plan: Vec::new(),
             pending_permissions: Vec::new(),
+            pending_elicitation: None,
+            options: Vec::new(),
             usage: Usage::default(),
             last_error: None,
             saw_delta_in_turn: false,
@@ -413,7 +708,20 @@ impl ProgressSnapshot {
             EventBody::SessionStarted { .. } => {
                 self.state = SessionState::Idle;
                 self.last_error = None;
+                self.pending_elicitation = None;
             }
+            EventBody::SessionResumed { .. } => {
+                self.state = SessionState::Idle;
+                self.last_error = None;
+                self.clear_transient_turn_state();
+                self.saw_delta_in_turn = false;
+            }
+            EventBody::PromptReceived { .. }
+            | EventBody::SteerSubmitted { .. }
+            | EventBody::SteerApplied { .. }
+            | EventBody::ThoughtDelta { .. }
+            | EventBody::ConfigChanged { .. }
+            | EventBody::SessionNotice { .. } => {}
             EventBody::TurnStarted { .. } => {
                 self.state = SessionState::Running;
                 self.last_error = None;
@@ -423,7 +731,6 @@ impl ProgressSnapshot {
                 self.saw_delta_in_turn = true;
                 self.append_assistant_text(text);
             }
-            EventBody::ThoughtDelta { .. } => {}
             EventBody::Message { text } => {
                 if !self.saw_delta_in_turn {
                     self.append_assistant_text(text);
@@ -435,61 +742,14 @@ impl ProgressSnapshot {
                 kind,
                 input,
                 locations,
-            } => {
-                if let Some(existing) = self.active_tools.iter_mut().find(|t| t.id == *id) {
-                    existing.title = title.clone();
-                    if kind.is_some() {
-                        existing.kind = kind.clone();
-                    }
-                    if input.is_some() {
-                        existing.input = input.clone();
-                    }
-                    if !locations.is_empty() {
-                        existing.locations = locations.clone();
-                    }
-                    existing.status = Some("running".to_string());
-                } else {
-                    self.active_tools.push(ActiveTool {
-                        id: id.clone(),
-                        title: title.clone(),
-                        kind: kind.clone(),
-                        input: input.clone(),
-                        locations: locations.clone(),
-                        status: Some("running".to_string()),
-                    });
-                }
-            }
+            } => self.upsert_active_tool(id, Some(title), kind, input, locations),
             EventBody::ToolUpdated {
                 id,
                 title,
                 kind,
                 input,
                 locations,
-            } => {
-                if let Some(existing) = self.active_tools.iter_mut().find(|t| t.id == *id) {
-                    if let Some(t) = title {
-                        existing.title = t.clone();
-                    }
-                    if kind.is_some() {
-                        existing.kind = kind.clone();
-                    }
-                    if input.is_some() {
-                        existing.input = input.clone();
-                    }
-                    if !locations.is_empty() {
-                        existing.locations = locations.clone();
-                    }
-                } else {
-                    self.active_tools.push(ActiveTool {
-                        id: id.clone(),
-                        title: title.clone().unwrap_or_default(),
-                        kind: kind.clone(),
-                        input: input.clone(),
-                        locations: locations.clone(),
-                        status: Some("running".to_string()),
-                    });
-                }
-            }
+            } => self.upsert_active_tool(id, title.as_deref(), kind, input, locations),
             EventBody::ToolFinished { id, .. } => {
                 self.active_tools.retain(|t| t.id != *id);
             }
@@ -530,41 +790,112 @@ impl ProgressSnapshot {
                 if self.pending_permissions.is_empty()
                     && self.state == SessionState::WaitingPermission
                 {
-                    self.state = SessionState::Running;
+                    self.state = if self.pending_elicitation.is_some() {
+                        SessionState::WaitingInput
+                    } else {
+                        SessionState::Running
+                    };
                 }
+            }
+            EventBody::ElicitationPending {
+                request_id,
+                title,
+                description,
+                fields,
+                expires_at,
+            } => {
+                self.pending_elicitation = Some(PendingElicitationInfo {
+                    request_id: request_id.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    fields: fields.clone(),
+                    requested_at: ev.ts.clone(),
+                    expires_at: expires_at.clone(),
+                });
+                self.state = SessionState::WaitingInput;
+            }
+            EventBody::ElicitationResolved { request_id, .. } => {
+                if self
+                    .pending_elicitation
+                    .as_ref()
+                    .is_some_and(|e| e.request_id == *request_id)
+                {
+                    self.pending_elicitation = None;
+                }
+                if self.pending_elicitation.is_none() && self.state == SessionState::WaitingInput {
+                    self.state = if !self.pending_permissions.is_empty() {
+                        SessionState::WaitingPermission
+                    } else {
+                        SessionState::Running
+                    };
+                }
+            }
+            EventBody::OptionsUpdated { options } => {
+                self.options = options.clone();
             }
             EventBody::Usage(usage) => {
                 self.usage.merge(usage);
             }
-            EventBody::ConfigChanged { .. } | EventBody::SessionNotice { .. } => {}
             EventBody::TurnFinished { usage, .. } => {
                 if !usage.is_empty() {
                     self.usage.merge(usage);
                 }
-                self.active_tools.clear();
-                self.pending_permissions.clear();
+                self.clear_transient_turn_state();
                 self.state = SessionState::Idle;
                 self.saw_delta_in_turn = false;
             }
             EventBody::TurnFailed { error, .. } => {
                 self.last_error = Some(error.clone());
-                self.active_tools.clear();
-                self.pending_permissions.clear();
+                self.clear_transient_turn_state();
                 self.state = SessionState::Idle;
                 self.saw_delta_in_turn = false;
             }
             EventBody::SessionStopped { .. } => {
-                self.active_tools.clear();
-                self.pending_permissions.clear();
+                self.clear_transient_turn_state();
                 self.state = SessionState::Stopped;
             }
             EventBody::SessionError { error } => {
                 self.last_error = Some(error.clone());
-                self.active_tools.clear();
-                self.pending_permissions.clear();
+                self.clear_transient_turn_state();
                 self.state = SessionState::Error;
             }
         }
+    }
+
+    fn upsert_active_tool(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        kind: &Option<String>,
+        input: &Option<Value>,
+        locations: &[String],
+    ) {
+        if let Some(existing) = self.active_tools.iter_mut().find(|t| t.id == id) {
+            if let Some(t) = title {
+                existing.title = t.to_string();
+            }
+            existing.kind = kind.clone().or_else(|| existing.kind.take());
+            existing.input = input.clone().or_else(|| existing.input.take());
+            if !locations.is_empty() {
+                existing.locations = locations.to_vec();
+            }
+            existing.status = Some("running".to_string());
+        } else {
+            self.active_tools.push(ActiveTool {
+                id: id.to_string(),
+                title: title.unwrap_or_default().to_string(),
+                kind: kind.clone(),
+                input: input.clone(),
+                locations: locations.to_vec(),
+                status: Some("running".to_string()),
+            });
+        }
+    }
+
+    fn clear_transient_turn_state(&mut self) {
+        self.active_tools.clear();
+        self.pending_permissions.clear();
+        self.pending_elicitation = None;
     }
 
     fn append_assistant_text(&mut self, text: &str) {
@@ -588,303 +919,5 @@ fn truncate_preview_tail(buf: &mut String, max_bytes: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_event(seq: u64, turn: Option<u64>, body: EventBody) -> Event {
-        Event {
-            v: EVENT_VERSION,
-            seq,
-            ts: "2026-11-25T05:00:00.000Z".to_string(),
-            session_id: "sess-1".to_string(),
-            turn,
-            body,
-            raw: None,
-        }
-    }
-
-    #[test]
-    fn event_serializes_with_flat_type_tag() {
-        let ev = mk_event(
-            1,
-            Some(2),
-            EventBody::TurnFinished {
-                stop_reason: StopReason::EndTurn,
-                usage: Usage {
-                    input_tokens: Some(10),
-                    output_tokens: Some(25),
-                    ..Usage::default()
-                },
-            },
-        );
-        assert_eq!(ev.body.event_type(), "turn.finished");
-        let json = serde_json::to_string(&ev).unwrap();
-        assert!(json.contains(r#""type":"turn.finished""#));
-        assert!(json.contains(r#""stop_reason":"end_turn""#));
-        let decoded: Event = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, ev);
-    }
-
-    #[test]
-    fn all_event_body_variants_have_expected_type_names() {
-        let cases = [
-            (
-                EventBody::SessionStarted {
-                    agent: "codex".into(),
-                    cwd: ".".into(),
-                    agent_session_id: None,
-                    adapter: None,
-                    pid: None,
-                },
-                "session.started",
-            ),
-            (
-                EventBody::TurnStarted {
-                    prompt: "hi".into(),
-                },
-                "turn.started",
-            ),
-            (
-                EventBody::MessageDelta { text: "a".into() },
-                "message.delta",
-            ),
-            (
-                EventBody::ThoughtDelta { text: "t".into() },
-                "thought.delta",
-            ),
-            (
-                EventBody::Message {
-                    text: "full".into(),
-                },
-                "message",
-            ),
-            (
-                EventBody::ToolStarted {
-                    id: "t1".into(),
-                    title: "Read".into(),
-                    kind: None,
-                    input: None,
-                    locations: vec![],
-                },
-                "tool.started",
-            ),
-            (
-                EventBody::ToolUpdated {
-                    id: "t1".into(),
-                    title: None,
-                    kind: None,
-                    input: None,
-                    locations: vec![],
-                },
-                "tool.updated",
-            ),
-            (
-                EventBody::ToolFinished {
-                    id: "t1".into(),
-                    status: "completed".into(),
-                    title: None,
-                    output: None,
-                },
-                "tool.finished",
-            ),
-            (EventBody::Plan { entries: vec![] }, "plan"),
-            (
-                EventBody::PermissionRequested {
-                    request_id: "r1".into(),
-                    title: "Run".into(),
-                    tool_call_id: None,
-                    kind: None,
-                    raw_input: None,
-                    options: vec![],
-                },
-                "permission.requested",
-            ),
-            (
-                EventBody::PermissionAnswered {
-                    request_id: "r1".into(),
-                    option_id: Some("allow".into()),
-                    allow: true,
-                    by: "caller".into(),
-                },
-                "permission.answered",
-            ),
-            (EventBody::Usage(Usage::default()), "usage"),
-            (
-                EventBody::ConfigChanged {
-                    option: "model".into(),
-                    value: "gpt-5".into(),
-                },
-                "config.changed",
-            ),
-            (
-                EventBody::TurnFinished {
-                    stop_reason: StopReason::EndTurn,
-                    usage: Usage::default(),
-                },
-                "turn.finished",
-            ),
-            (
-                EventBody::TurnFailed {
-                    error: "boom".into(),
-                    retryable: false,
-                },
-                "turn.failed",
-            ),
-            (
-                EventBody::SessionNotice {
-                    text: "note".into(),
-                },
-                "session.notice",
-            ),
-            (
-                EventBody::SessionStopped {
-                    reason: "closed".into(),
-                },
-                "session.stopped",
-            ),
-            (
-                EventBody::SessionError {
-                    error: "crashed".into(),
-                },
-                "session.error",
-            ),
-        ];
-
-        for (body, expected_type) in cases {
-            assert_eq!(body.event_type(), expected_type);
-            let value = serde_json::to_value(&body).unwrap();
-            assert_eq!(value["type"], expected_type);
-        }
-    }
-
-    #[test]
-    fn progress_snapshot_folds_events_and_truncates_utf8_preview() {
-        let long_chunk = "中".repeat(2000); // 6000 bytes, 2000 chars
-        let events = vec![
-            mk_event(
-                1,
-                None,
-                EventBody::SessionStarted {
-                    agent: "codex".into(),
-                    cwd: "/repo".into(),
-                    agent_session_id: Some("acp-1".into()),
-                    adapter: None,
-                    pid: Some(42),
-                },
-            ),
-            mk_event(
-                2,
-                Some(1),
-                EventBody::TurnStarted {
-                    prompt: "go".into(),
-                },
-            ),
-            mk_event(
-                3,
-                Some(1),
-                EventBody::ToolStarted {
-                    id: "tool-1".into(),
-                    title: "Bash".into(),
-                    kind: Some("execute".into()),
-                    input: None,
-                    locations: vec![],
-                },
-            ),
-            mk_event(
-                4,
-                Some(1),
-                EventBody::ToolUpdated {
-                    id: "tool-1".into(),
-                    title: Some("Bash ls".into()),
-                    kind: None,
-                    input: Some(serde_json::json!({"cmd": "ls"})),
-                    locations: vec!["src/lib.rs".into()],
-                },
-            ),
-            mk_event(
-                5,
-                Some(1),
-                EventBody::PermissionRequested {
-                    request_id: "perm-1".into(),
-                    title: "Allow Bash?".into(),
-                    tool_call_id: Some("tool-1".into()),
-                    kind: Some("execute".into()),
-                    raw_input: None,
-                    options: vec![PermissionOption {
-                        id: "allow".into(),
-                        name: "Allow".into(),
-                        kind: "allow_once".into(),
-                    }],
-                },
-            ),
-            mk_event(
-                6,
-                Some(1),
-                EventBody::PermissionAnswered {
-                    request_id: "perm-1".into(),
-                    option_id: Some("allow".into()),
-                    allow: true,
-                    by: "caller".into(),
-                },
-            ),
-            mk_event(
-                7,
-                Some(1),
-                EventBody::ToolFinished {
-                    id: "tool-1".into(),
-                    status: "completed".into(),
-                    title: None,
-                    output: Some("ok".into()),
-                },
-            ),
-            mk_event(
-                8,
-                Some(1),
-                EventBody::Plan {
-                    entries: vec![PlanEntry {
-                        content: "Step 1".into(),
-                        status: "completed".into(),
-                        priority: "high".into(),
-                    }],
-                },
-            ),
-            mk_event(
-                9,
-                Some(1),
-                EventBody::MessageDelta {
-                    text: long_chunk.clone(),
-                },
-            ),
-            mk_event(
-                10,
-                Some(1),
-                EventBody::Message {
-                    text: "ignored duplicate when delta seen".into(),
-                },
-            ),
-            mk_event(
-                11,
-                Some(1),
-                EventBody::TurnFinished {
-                    stop_reason: StopReason::EndTurn,
-                    usage: Usage {
-                        output_tokens: Some(123),
-                        ..Usage::default()
-                    },
-                },
-            ),
-        ];
-
-        let snap = ProgressSnapshot::from_events(&events);
-        assert_eq!(snap.state, SessionState::Idle);
-        assert_eq!(snap.last_seq, 11);
-        assert_eq!(snap.current_turn, Some(1));
-        assert_eq!(snap.assistant_chars, 2000);
-        assert!(snap.assistant_text_preview.len() <= PREVIEW_MAX_BYTES);
-        assert!(snap.assistant_text_preview.ends_with("中"));
-        assert!(snap.active_tools.is_empty());
-        assert!(snap.pending_permissions.is_empty());
-        assert_eq!(snap.plan.len(), 1);
-        assert_eq!(snap.usage.output_tokens, Some(123));
-    }
-}
+#[path = "event_tests.rs"]
+mod tests;

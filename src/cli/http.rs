@@ -1,100 +1,200 @@
-//! Typed HTTP client for the eucli-agent-scheduler REST and SSE endpoints.
+//! Typed HTTP/SSE client for the `eucli-agent-scheduler` REST API.
 //!
-//! [`SchedulerClient`] is the single network entry point for `eucli-as`. It
-//! normalizes the base URL once at construction, injects
-//! `Authorization: Bearer <token>` on every `/v1/*` call, and maps the
-//! scheduler's `{"error":{"code","message"}}` envelope onto [`CliError::Server`].
+//! [`SchedulerClient`] defines clean CLI wire request/response types so
+//! `eucli-as` stays decoupled from server internals, injects
+//! `Authorization: Bearer <token>` on `/v1/*` calls, and maps the scheduler's
+//! `{"error":{"code","message"}}` envelope onto [`CliError::Server`].
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::CliError;
-use crate::agents::AgentProbe;
 use crate::driver::PermissionDecision;
-use crate::event::{Event, SessionState};
-use crate::manager::CreateSessionParams;
-use crate::session::{PromptEnqueueResult, SessionDetail};
+use crate::event::{
+    ElicitationStatus, ElicitationSubmission, Event, OptionDescriptor, PermissionPolicy,
+    PromptInputBlock, SessionState,
+};
+use crate::plugin::host::PluginSummary;
+use crate::plugin::lifecycle::InstallStateSnapshot;
+use crate::plugin::store_index::StoreCatalog;
+use crate::session::{PromptEnqueueResult, SessionDetail, SteerResult};
 
-/// Timeout for establishing the underlying TCP/TLS connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Timeout applied to non-streaming REST calls only. SSE responses must never
-/// inherit a total-request deadline, otherwise long-lived watches get cut off.
 const REST_TIMEOUT: Duration = Duration::from_secs(30);
+const PLUGIN_IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
+const PLUGIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// JSON body of `GET /health`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ---------------------------------------------------------------------------
+// Wire request & response contracts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
     pub status: String,
     pub service: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_suffix: Option<String>,
+    #[serde(default)]
     pub active_sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_plugins: Option<usize>,
 }
 
-/// JSON body of `GET /v1/agents`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentsList {
-    pub agents: Vec<AgentProbe>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginsList {
+    pub plugins: Vec<PluginSummary>,
 }
 
-/// JSON body of `GET /v1/sessions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginDetailResponse {
+    pub plugin: PluginSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<OptionDescriptor>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginMutationResponse {
+    pub plugin: PluginSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginInstallResponse {
+    pub result: Value,
+    pub plugin: PluginSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallStateResponse {
+    pub install_state: InstallStateSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovePluginResponse {
+    pub removed: bool,
+    pub plugin_id: String,
+    pub purged_data: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StorePluginsResponse {
+    pub catalog: StoreCatalog,
+    #[serde(default)]
+    pub plugins: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub plugin_id: String,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<PermissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResumeSessionRequest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<PermissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<PromptInputBlock>>,
+    pub queue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<PromptInputBlock>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionsList {
     pub sessions: Vec<SessionDetail>,
 }
 
-/// JSON body of `POST /v1/sessions/{id}/cancel`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelResult {
     pub cancelled: bool,
 }
 
-/// JSON body of `POST /v1/sessions/{id}/permissions/{req_id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerPermissionResult {
     pub answered: bool,
     pub request_id: String,
 }
 
-/// JSON body of `GET /v1/sessions/{id}/events`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerElicitationResult {
+    pub answered: bool,
+    pub request_id: String,
+    pub status: ElicitationStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsList {
     pub events: Vec<Event>,
 }
 
-/// JSON body of `DELETE /v1/sessions/{id}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteSessionResult {
     pub stopped: bool,
     pub purged: bool,
 }
 
+// ---------------------------------------------------------------------------
+// HTTP/SSE client
+// ---------------------------------------------------------------------------
+
 /// Async client covering every REST and SSE endpoint of the scheduler.
 #[derive(Debug, Clone)]
 pub struct SchedulerClient {
-    /// Normalized base URL without a trailing slash, e.g. `http://127.0.0.1:9380`.
     base_url: String,
     api_key: Option<String>,
     http: reqwest::Client,
 }
 
 impl SchedulerClient {
-    /// Builds a client for `base_url`.
-    ///
-    /// The URL is trimmed of trailing slashes and validated eagerly so
-    /// malformed endpoints fail before the first request. No global request
-    /// timeout is configured: only non-streaming calls carry [`REST_TIMEOUT`].
+    /// Build a client without a global request timeout so SSE watches never get cut off.
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, CliError> {
         let base_url = normalize_base_url(&base_url.into())?;
         let api_key = api_key
-            .map(|key| key.trim().to_string())
-            .filter(|key| !key.is_empty());
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
-            .map_err(|err| CliError::Transport(format!("failed to build HTTP client: {err}")))?;
+            .map_err(|e| CliError::Transport(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             base_url,
             api_key,
@@ -104,76 +204,209 @@ impl SchedulerClient {
 
     /// `GET /health` — public endpoint; the API key is deliberately not sent.
     pub async fn health(&self) -> Result<HealthStatus, CliError> {
-        let request = self
-            .http
-            .get(format!("{}/health", self.base_url))
-            .timeout(REST_TIMEOUT);
-        send_json(request).await
+        let url = format!("{}/health", self.base_url);
+        send_json(self.http.get(url).timeout(REST_TIMEOUT)).await
     }
 
-    /// `GET /v1/agents`
-    pub async fn list_agents(&self) -> Result<AgentsList, CliError> {
-        let request = self.authenticated(reqwest::Method::GET, self.v1_endpoint(&["agents"]))?;
-        send_json(request).await
+    // -- Plugins & Store ----------------------------------------------------
+
+    pub async fn list_plugins(&self) -> Result<PluginsList, CliError> {
+        self.req_empty(Method::GET, self.v1(&["plugins"]), REST_TIMEOUT)
+            .await
     }
 
-    /// `POST /v1/sessions`
+    pub async fn get_plugin(
+        &self,
+        id: &str,
+        probe_options: bool,
+        cwd: Option<&str>,
+    ) -> Result<PluginDetailResponse, CliError> {
+        let q = GetPluginQuery {
+            probe_options: probe_options.then_some(true),
+            cwd,
+        };
+        send_json(
+            self.authed(Method::GET, self.plugin_url(id, "")?, REST_TIMEOUT)?
+                .query(&q),
+        )
+        .await
+    }
+
+    pub async fn enable_plugin(&self, id: &str) -> Result<PluginMutationResponse, CliError> {
+        self.req_empty(Method::PUT, self.plugin_url(id, "/enable")?, REST_TIMEOUT)
+            .await
+    }
+
+    pub async fn disable_plugin(&self, id: &str) -> Result<PluginMutationResponse, CliError> {
+        self.req_empty(Method::PUT, self.plugin_url(id, "/disable")?, REST_TIMEOUT)
+            .await
+    }
+
+    pub async fn update_plugin_config(
+        &self,
+        id: &str,
+        config: &BTreeMap<String, Value>,
+    ) -> Result<PluginMutationResponse, CliError> {
+        let url = self.plugin_url(id, "/config")?;
+        self.req_json(
+            Method::PUT,
+            url,
+            &serde_json::json!({ "config": config }),
+            REST_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn import_plugin_zip(
+        &self,
+        zip_bytes: Vec<u8>,
+    ) -> Result<PluginInstallResponse, CliError> {
+        let req = self
+            .authed(
+                Method::POST,
+                self.v1(&["plugins", "import"]),
+                PLUGIN_IMPORT_TIMEOUT,
+            )?
+            .header(reqwest::header::CONTENT_TYPE, "application/zip")
+            .body(zip_bytes);
+        send_json(req).await
+    }
+
+    pub async fn install_plugin(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<PluginInstallResponse, CliError> {
+        let url = self.plugin_url(id, "/install")?;
+        self.req_json(
+            Method::POST,
+            url,
+            &version_body(version),
+            PLUGIN_INSTALL_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn update_plugin(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<PluginInstallResponse, CliError> {
+        let url = self.plugin_url(id, "/update")?;
+        self.req_json(
+            Method::POST,
+            url,
+            &version_body(version),
+            PLUGIN_INSTALL_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn cancel_plugin_operation(
+        &self,
+        id: &str,
+    ) -> Result<InstallStateResponse, CliError> {
+        self.req_empty(Method::POST, self.plugin_url(id, "/cancel")?, REST_TIMEOUT)
+            .await
+    }
+
+    pub async fn get_plugin_install_state(
+        &self,
+        id: &str,
+    ) -> Result<InstallStateResponse, CliError> {
+        self.req_empty(
+            Method::GET,
+            self.plugin_url(id, "/install-state")?,
+            REST_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn remove_plugin(
+        &self,
+        id: &str,
+        purge_data: bool,
+    ) -> Result<RemovePluginResponse, CliError> {
+        let req = self
+            .authed(Method::DELETE, self.plugin_url(id, "")?, REST_TIMEOUT)?
+            .query(&[("purge_data", purge_data)]);
+        send_json(req).await
+    }
+
+    pub async fn list_store_plugins(&self) -> Result<StorePluginsResponse, CliError> {
+        self.req_empty(Method::GET, self.v1(&["store", "plugins"]), REST_TIMEOUT)
+            .await
+    }
+
+    // -- Sessions -----------------------------------------------------------
+
     pub async fn create_session(
         &self,
-        params: &CreateSessionParams,
+        params: &CreateSessionRequest,
     ) -> Result<SessionDetail, CliError> {
-        let request = self
-            .authenticated(reqwest::Method::POST, self.v1_endpoint(&["sessions"]))?
-            .json(params);
-        send_json(request).await
+        self.req_json(Method::POST, self.v1(&["sessions"]), params, REST_TIMEOUT)
+            .await
     }
 
-    /// `GET /v1/sessions` with an optional `state` filter.
     pub async fn list_sessions(
         &self,
         state: Option<SessionState>,
     ) -> Result<SessionsList, CliError> {
-        let mut request =
-            self.authenticated(reqwest::Method::GET, self.v1_endpoint(&["sessions"]))?;
+        let mut req = self.authed(Method::GET, self.v1(&["sessions"]), REST_TIMEOUT)?;
         if let Some(state) = state {
-            request = request.query(&[("state", state.as_str())]);
+            req = req.query(&[("state", state.as_str())]);
         }
-        send_json(request).await
+        send_json(req).await
     }
 
-    /// `GET /v1/sessions/{id}`
     pub async fn get_session(&self, id: &str) -> Result<SessionDetail, CliError> {
-        let request = self.authenticated(reqwest::Method::GET, self.session_endpoint(id)?)?;
-        send_json(request).await
+        self.req_empty(Method::GET, self.session_url(id, "")?, REST_TIMEOUT)
+            .await
     }
 
-    /// `POST /v1/sessions/{id}/prompts`
+    pub async fn delete_session(
+        &self,
+        id: &str,
+        purge: bool,
+    ) -> Result<DeleteSessionResult, CliError> {
+        let req = self
+            .authed(Method::DELETE, self.session_url(id, "")?, REST_TIMEOUT)?
+            .query(&[("purge", purge)]);
+        send_json(req).await
+    }
+
+    pub async fn resume_session(
+        &self,
+        id: &str,
+        params: &ResumeSessionRequest,
+    ) -> Result<SessionDetail, CliError> {
+        let url = self.session_url(id, "/resume")?;
+        self.req_json(Method::POST, url, params, REST_TIMEOUT).await
+    }
+
     pub async fn send_prompt(
         &self,
         id: &str,
-        prompt: &str,
-        queue: bool,
+        body: &SendPromptRequest,
     ) -> Result<PromptEnqueueResult, CliError> {
-        let body = SendPromptBody { prompt, queue };
-        let request = self
-            .authenticated(
-                reqwest::Method::POST,
-                format!("{}/prompts", self.session_endpoint(id)?),
-            )?
-            .json(&body);
-        send_json(request).await
+        let url = self.session_url(id, "/prompts")?;
+        self.req_json(Method::POST, url, body, REST_TIMEOUT).await
     }
 
-    /// `POST /v1/sessions/{id}/cancel`
+    pub async fn steer_session(
+        &self,
+        id: &str,
+        body: &SteerRequest,
+    ) -> Result<SteerResult, CliError> {
+        let url = self.session_url(id, "/steer")?;
+        self.req_json(Method::POST, url, body, REST_TIMEOUT).await
+    }
+
     pub async fn cancel_session(&self, id: &str) -> Result<CancelResult, CliError> {
-        let request = self.authenticated(
-            reqwest::Method::POST,
-            format!("{}/cancel", self.session_endpoint(id)?),
-        )?;
-        send_json(request).await
+        self.req_empty(Method::POST, self.session_url(id, "/cancel")?, REST_TIMEOUT)
+            .await
     }
 
-    /// `POST /v1/sessions/{id}/permissions/{req_id}`
     pub async fn answer_permission(
         &self,
         id: &str,
@@ -181,24 +414,23 @@ impl SchedulerClient {
         decision: &PermissionDecision,
     ) -> Result<AnswerPermissionResult, CliError> {
         let req_id = validate_identifier(req_id, "permission request id")?;
-        let body = AnswerPermissionBody {
-            decision: if decision.allow { "allow" } else { "deny" },
-            option_id: decision.option_id.as_deref(),
-        };
-        let request = self
-            .authenticated(
-                reqwest::Method::POST,
-                format!(
-                    "{}/permissions/{}",
-                    self.session_endpoint(id)?,
-                    encode_path_segment(req_id)
-                ),
-            )?
-            .json(&body);
-        send_json(request).await
+        let url = self.session_url(id, &format!("/permissions/{}", encode_segment(req_id)))?;
+        self.req_json(Method::POST, url, decision, REST_TIMEOUT)
+            .await
     }
 
-    /// `GET /v1/sessions/{id}/events?after_seq=&limit=&include_raw=`
+    pub async fn answer_elicitation(
+        &self,
+        id: &str,
+        req_id: &str,
+        submission: &ElicitationSubmission,
+    ) -> Result<AnswerElicitationResult, CliError> {
+        let req_id = validate_identifier(req_id, "elicitation request id")?;
+        let url = self.session_url(id, &format!("/elicitations/{}", encode_segment(req_id)))?;
+        self.req_json(Method::POST, url, submission, REST_TIMEOUT)
+            .await
+    }
+
     pub async fn list_events(
         &self,
         id: &str,
@@ -206,79 +438,84 @@ impl SchedulerClient {
         limit: usize,
         include_raw: bool,
     ) -> Result<EventsList, CliError> {
-        let query = ListEventsQuery {
+        let q = ListEventsQuery {
             after_seq,
             limit,
             include_raw,
         };
-        let request = self
-            .authenticated(
-                reqwest::Method::GET,
-                format!("{}/events", self.session_endpoint(id)?),
-            )?
-            .query(&query);
-        send_json(request).await
+        send_json(
+            self.authed(Method::GET, self.session_url(id, "/events")?, REST_TIMEOUT)?
+                .query(&q),
+        )
+        .await
     }
 
-    /// `DELETE /v1/sessions/{id}?purge=`
-    pub async fn delete_session(
-        &self,
-        id: &str,
-        purge: bool,
-    ) -> Result<DeleteSessionResult, CliError> {
-        let request = self
-            .authenticated(reqwest::Method::DELETE, self.session_endpoint(id)?)?
-            .query(&DeleteSessionQuery { purge });
-        send_json(request).await
-    }
-
-    /// `GET /v1/sessions/{id}/stream?after_seq=`
-    ///
-    /// Returns the raw streaming response so callers can feed its
-    /// [`reqwest::Response::bytes_stream`] into [`crate::cli::sse`]. When
-    /// `after_seq` is non-zero it is sent both as the query cursor and as the
-    /// `Last-Event-ID` header, matching the server's resume semantics.
+    /// `GET /v1/sessions/{id}/stream?after_seq=` (SSE — intentionally no total timeout).
     pub async fn open_event_stream(
         &self,
         id: &str,
         after_seq: u64,
     ) -> Result<reqwest::Response, CliError> {
-        let mut request = self
+        let mut req = self
             .http
-            .get(format!("{}/stream", self.session_endpoint(id)?))
-            .query(&StreamEventsQuery { after_seq })
+            .get(self.session_url(id, "/stream")?)
+            .query(&[("after_seq", after_seq)])
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::AUTHORIZATION, self.auth_header()?);
         if after_seq > 0 {
-            request = request.header("Last-Event-ID", after_seq.to_string());
+            req = req.header("Last-Event-ID", after_seq.to_string());
         }
-        let response = request.send().await.map_err(transport_error)?;
-        ensure_success(response).await
+        ensure_success(req.send().await.map_err(transport_error)?).await
     }
 
-    fn session_endpoint(&self, id: &str) -> Result<String, CliError> {
+    async fn req_empty<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: String,
+        timeout: Duration,
+    ) -> Result<T, CliError> {
+        send_json(self.authed(method, url, timeout)?).await
+    }
+
+    async fn req_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: String,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<T, CliError> {
+        send_json(self.authed(method, url, timeout)?.json(body)).await
+    }
+
+    fn plugin_url(&self, id: &str, suffix: &str) -> Result<String, CliError> {
+        let id = validate_identifier(id, "plugin id")?;
+        Ok(format!("{}{suffix}", self.v1(&["plugins", id])))
+    }
+
+    fn session_url(&self, id: &str, suffix: &str) -> Result<String, CliError> {
         let id = validate_identifier(id, "session id")?;
-        Ok(self.v1_endpoint(&["sessions", id]))
+        Ok(format!("{}{suffix}", self.v1(&["sessions", id])))
     }
 
-    fn v1_endpoint(&self, segments: &[&str]) -> String {
+    fn v1(&self, segments: &[&str]) -> String {
         let mut url = format!("{}/v1", self.base_url);
-        for segment in segments {
+        for seg in segments {
             url.push('/');
-            url.push_str(&encode_path_segment(segment));
+            url.push_str(&encode_segment(seg));
         }
         url
     }
 
-    fn authenticated(
+    fn authed(
         &self,
-        method: reqwest::Method,
+        method: Method,
         url: String,
+        timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, CliError> {
         Ok(self
             .http
             .request(method, url)
-            .timeout(REST_TIMEOUT)
+            .timeout(timeout)
             .header(reqwest::header::AUTHORIZATION, self.auth_header()?))
     }
 
@@ -292,37 +529,25 @@ impl SchedulerClient {
     }
 }
 
-/// Parses a JSON success body, or converts a non-2xx response into
-/// [`CliError::Server`] carrying the scheduler's error envelope.
-async fn decode_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, CliError> {
-    let resp = ensure_success(resp).await?;
+async fn send_json<T: DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<T, CliError> {
+    let resp = ensure_success(req.send().await.map_err(transport_error)?).await?;
     let body = resp.text().await.map_err(transport_error)?;
     Ok(serde_json::from_str(&body)?)
 }
 
-/// Sends a REST request and decodes its JSON response.
-async fn send_json<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T, CliError> {
-    let response = request.send().await.map_err(transport_error)?;
-    decode_json(response).await
-}
-
-/// Passes successful responses through and turns everything else into a
-/// [`CliError::Server`], preferring the scheduler's structured error envelope.
 async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, CliError> {
     if resp.status().is_success() {
         return Ok(resp);
     }
-
     let status = resp.status();
     let reason = status.canonical_reason().unwrap_or("request failed");
     let body = resp.text().await.map_err(transport_error)?;
     let trimmed = body.trim();
-
-    let error = match serde_json::from_str::<ErrorEnvelope>(trimmed) {
-        Ok(envelope) => CliError::Server {
+    Err(match serde_json::from_str::<ErrorEnvelope>(trimmed) {
+        Ok(env) => CliError::Server {
             status: status.as_u16(),
-            code: envelope.error.code,
-            message: envelope.error.message,
+            code: env.error.code,
+            message: env.error.message,
         },
         Err(_) => CliError::Server {
             status: status.as_u16(),
@@ -333,23 +558,20 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, Cl
                 trimmed.to_string()
             },
         },
-    };
-    Err(error)
+    })
 }
 
 fn transport_error(err: reqwest::Error) -> CliError {
     CliError::Transport(err.to_string())
 }
 
-/// Trims the URL, requires an absolute `http`/`https` endpoint without query
-/// or fragment, and strips trailing slashes.
 fn normalize_base_url(raw: &str) -> Result<String, CliError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CliError::Config("server URL must not be empty".to_string()));
     }
     let url = reqwest::Url::parse(trimmed)
-        .map_err(|err| CliError::Config(format!("invalid server URL '{trimmed}': {err}")))?;
+        .map_err(|e| CliError::Config(format!("invalid server URL '{trimmed}': {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(CliError::Config(format!(
             "invalid server URL '{trimmed}': expected an http or https URL"
@@ -363,8 +585,6 @@ fn normalize_base_url(raw: &str) -> Result<String, CliError> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-/// Rejects empty identifiers and bare `.`/`..` segments, which a URL parser
-/// would otherwise treat as path traversal rather than an opaque identifier.
 fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliError> {
     if raw.trim().is_empty() {
         return Err(CliError::InvalidArgument(format!(
@@ -379,21 +599,26 @@ fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliErro
     Ok(raw)
 }
 
-/// Percent-encodes every byte outside the RFC 3986 unreserved set so dynamic
-/// identifiers can never inject path structure.
-fn encode_path_segment(raw: &str) -> String {
+fn encode_segment(raw: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
+            out.push(char::from(byte));
         } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
     }
-    encoded
+    out
+}
+
+fn version_body(version: Option<&str>) -> Value {
+    match version {
+        Some(v) => serde_json::json!({ "version": v }),
+        None => serde_json::json!({}),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -408,16 +633,11 @@ struct ErrorDetail {
 }
 
 #[derive(Debug, Serialize)]
-struct SendPromptBody<'a> {
-    prompt: &'a str,
-    queue: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct AnswerPermissionBody<'a> {
-    decision: &'static str,
+struct GetPluginQuery<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    option_id: Option<&'a str>,
+    probe_options: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -427,461 +647,292 @@ struct ListEventsQuery {
     include_raw: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct DeleteSessionQuery {
-    purge: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct StreamEventsQuery {
-    after_seq: u64,
-}
-
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
 
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Method as HttpMethod, StatusCode, Uri};
+    use axum::response::{IntoResponse, Response};
+    use axum::{Json, Router};
     use futures_util::StreamExt;
     use serde_json::json;
-    use tempfile::TempDir;
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::agents::AgentRegistry;
-    use crate::api::{AppState, build_router};
-    use crate::auth::AuthConfig;
-    use crate::config::ServerConfig;
-    use crate::driver::{
-        AgentDriver, DriverCommand, DriverError, DriverLaunchConfig, DriverSignal,
-    };
-    use crate::event::{EventBody, StopReason, Usage};
-    use crate::manager::SessionManager;
-    use crate::store::Store;
+    use crate::event::SteerOutcome;
+    use crate::plugin::lifecycle::InstallStage;
 
-    const TEST_TOKEN: &str = "http-client-test-token";
+    const TOKEN: &str = "cli-http-unit-token";
 
-    /// In-memory driver that acknowledges prompts and completes turns at once.
-    #[derive(Debug, Clone, Copy, Default)]
-    struct FakeAgentDriver;
-
-    impl AgentDriver for FakeAgentDriver {
-        fn spawn(
-            &self,
-            _cfg: DriverLaunchConfig,
-            mut commands: mpsc::UnboundedReceiver<DriverCommand>,
-            signals: mpsc::UnboundedSender<DriverSignal>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send>> {
-            Box::pin(async move {
-                let _ = signals.send(DriverSignal::Ready {
-                    agent_session_id: Some("fake-acp-session".to_string()),
-                    pid: Some(4242),
-                    adapter: Some("fake-acp".to_string()),
-                });
-
-                while let Some(command) = commands.recv().await {
-                    match command {
-                        DriverCommand::Prompt { turn, text } => {
-                            let _ = signals.send(DriverSignal::Event {
-                                turn: Some(turn),
-                                body: EventBody::TurnStarted { prompt: text },
-                                raw: Some(json!({ "fake": true })),
-                            });
-                            let _ = signals.send(DriverSignal::Event {
-                                turn: Some(turn),
-                                body: EventBody::MessageDelta {
-                                    text: "hello".to_string(),
-                                },
-                                raw: None,
-                            });
-                            let _ = signals.send(DriverSignal::Event {
-                                turn: Some(turn),
-                                body: EventBody::TurnFinished {
-                                    stop_reason: StopReason::EndTurn,
-                                    usage: Usage::default(),
-                                },
-                                raw: None,
-                            });
-                            let _ = signals.send(DriverSignal::TurnCompleted { turn });
-                        }
-                        DriverCommand::Cancel => {}
-                        DriverCommand::AnswerPermission { reply, .. } => {
-                            let _ = reply.send(Ok(()));
-                        }
-                        DriverCommand::Close => {
-                            let _ = signals.send(DriverSignal::Exited {
-                                reason: "closed".to_string(),
-                                is_error: false,
-                            });
-                            return Ok(());
-                        }
-                    }
-                }
-                Ok(())
-            })
-        }
+    #[derive(Default)]
+    struct Recorded {
+        last_body: Option<Value>,
+        last_zip_len: Option<usize>,
+        last_ct: Option<String>,
+        last_event_id: Option<String>,
     }
 
-    struct TestServer {
+    struct MockServer {
         base_url: String,
-        workspace_dir: TempDir,
+        state: Arc<Mutex<Recorded>>,
         task: JoinHandle<()>,
     }
-
-    impl Drop for TestServer {
+    impl Drop for MockServer {
         fn drop(&mut self) {
             self.task.abort();
         }
     }
 
-    async fn spawn_test_server(max_concurrent_sessions: usize) -> TestServer {
+    fn plugin_json(id: &str, enabled: bool) -> Value {
+        json!({
+            "id": id, "name": id, "description": "mock", "version": "0.1.0",
+            "enabled": enabled, "running": false, "health": { "status": "ready" },
+            "capabilities": {}, "options": [], "user_config": {}
+        })
+    }
+
+    fn install_json(id: &str, stage: &str) -> Value {
+        json!({
+            "pluginId": id, "operationId": "op-1", "action": "install", "stage": stage,
+            "cancellable": false, "startedAt": "2026-12-27T00:00:00Z", "updatedAt": "2026-12-27T00:00:01Z"
+        })
+    }
+
+    fn session_json(id: &str, plugin_id: &str) -> Value {
+        json!({
+            "record": {
+                "id": id, "plugin_id": plugin_id, "cwd": "/tmp", "state": "idle", "options": {},
+                "permission_policy": "manual", "idle_ttl_secs": 300, "last_seq": 2, "resume_count": 0,
+                "created_at": "2026-12-27T00:00:00Z", "updated_at": "2026-12-27T00:00:00Z", "last_activity_at": "2026-12-27T00:00:00Z"
+            },
+            "snapshot": {
+                "state": "idle", "last_seq": 2, "assistant_chars": 0, "assistant_text_preview": "",
+                "active_tools": [], "plan": [], "pending_permissions": [], "usage": {}
+            },
+            "queued_prompts": 0
+        })
+    }
+
+    async fn mock_dispatch(
+        State(st): State<Arc<Mutex<Recorded>>>,
+        method: HttpMethod,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let path = uri.path();
+        if path == "/health" {
+            return Json(json!({ "status": "ok", "service": "eucli-agent-scheduler", "version": "0.2.0", "active_sessions": 0 })).into_response();
+        }
+        let authed = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == format!("Bearer {TOKEN}"));
+        if !authed {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": { "code": "unauthorized", "message": "bad token" } })),
+            )
+                .into_response();
+        }
+        let query = uri.query().unwrap_or("");
+        let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+        if let Some(val) = &parsed {
+            st.lock().unwrap().last_body = Some(val.clone());
+        }
+        match (method.as_str(), path) {
+            ("GET", "/v1/plugins") => Json(json!({ "plugins": [plugin_json("p1", true)] })).into_response(),
+            ("POST", "/v1/plugins/import") => {
+                let mut g = st.lock().unwrap();
+                g.last_zip_len = Some(body.len());
+                g.last_ct = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from);
+                Json(json!({ "result": { "version": "0.1.0" }, "plugin": plugin_json("p1", true) })).into_response()
+            }
+            ("GET", "/v1/plugins/p1") => Json(json!({ "plugin": plugin_json("p1", true), "options": [] })).into_response(),
+            ("PUT", "/v1/plugins/p1/enable") => Json(json!({ "plugin": plugin_json("p1", true) })).into_response(),
+            ("PUT", "/v1/plugins/p1/disable") => Json(json!({ "plugin": plugin_json("p1", false) })).into_response(),
+            ("PUT", "/v1/plugins/p1/config") => Json(json!({ "plugin": plugin_json("p1", true) })).into_response(),
+            ("POST", "/v1/plugins/p1/install") | ("POST", "/v1/plugins/p1/update") => {
+                Json(json!({ "result": { "version": "0.2.0" }, "plugin": plugin_json("p1", true) })).into_response()
+            }
+            ("POST", "/v1/plugins/p1/cancel") => Json(json!({ "install_state": install_json("p1", "cancelled") })).into_response(),
+            ("GET", "/v1/plugins/p1/install-state") => Json(json!({ "install_state": install_json("p1", "idle") })).into_response(),
+            ("DELETE", "/v1/plugins/p1") => Json(json!({ "removed": true, "plugin_id": "p1", "purged_data": query.contains("purge_data=true") })).into_response(),
+            ("GET", "/v1/store/plugins") => Json(json!({ "catalog": { "schemaVersion": 1, "updatedAt": "2026-12-27T00:00:00Z", "plugins": [] }, "plugins": [] })).into_response(),
+            ("POST", "/v1/sessions") => Json(session_json("s1", "p1")).into_response(),
+            ("GET", "/v1/sessions") => Json(json!({ "sessions": [session_json("s1", "p1")] })).into_response(),
+            ("GET", "/v1/sessions/missing") => (StatusCode::NOT_FOUND, Json(json!({ "error": { "code": "not_found", "message": "gone" } }))).into_response(),
+            ("GET", "/v1/sessions/s1") | ("POST", "/v1/sessions/s1/resume") => Json(session_json("s1", "p1")).into_response(),
+            ("DELETE", "/v1/sessions/s1") => Json(json!({ "stopped": true, "purged": query.contains("purge=true") })).into_response(),
+            ("POST", "/v1/sessions/s1/prompts") => Json(json!({ "turn": 1, "queued": false, "position": 0 })).into_response(),
+            ("POST", "/v1/sessions/s1/steer") => Json(json!({ "turn": 1, "outcome": "injected" })).into_response(),
+            ("POST", "/v1/sessions/s1/cancel") => Json(json!({ "cancelled": true })).into_response(),
+            ("POST", "/v1/sessions/s1/permissions/perm-1") => Json(json!({ "answered": true, "request_id": "perm-1" })).into_response(),
+            ("POST", "/v1/sessions/s1/elicitations/elic-1") => Json(json!({ "answered": true, "request_id": "elic-1", "status": "submitted" })).into_response(),
+            ("GET", "/v1/sessions/s1/events") => Json(json!({ "events": [] })).into_response(),
+            ("GET", "/v1/sessions/s1/stream") => {
+                st.lock().unwrap().last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok()).map(String::from);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    "id: 5\ndata: {\"v\":1,\"seq\":5,\"ts\":\"2026-12-27T00:00:00Z\",\"session_id\":\"s1\",\"type\":\"message.delta\",\"text\":\"hi\"}\n\n",
+                ).into_response()
+            }
+            _ => (StatusCode::NOT_FOUND, Json(json!({ "error": { "code": "not_found", "message": path } }))).into_response(),
+        }
+    }
+
+    async fn spawn_mock() -> MockServer {
+        let state = Arc::new(Mutex::new(Recorded::default()));
+        let app = Router::new()
+            .fallback(mock_dispatch)
+            .with_state(Arc::clone(&state));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let data_dir = TempDir::new().unwrap();
-        let workspace_dir = TempDir::new().unwrap();
-
-        let config = ServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: addr.port(),
-            data_dir: data_dir.path().to_path_buf(),
-            instance_suffix: Some("http-client-test".to_string()),
-            api_key: Some(TEST_TOKEN.to_string()),
-            max_concurrent_sessions,
-            default_idle_ttl_secs: 300,
-            default_permission_timeout_secs: 30,
-            agents_file: None,
-        };
-        let auth = AuthConfig::load_or_init(
-            &config.data_dir,
-            config.port,
-            config.instance_suffix.clone(),
-            config.api_key.as_deref(),
-        )
-        .unwrap();
-        let registry = AgentRegistry::builtin().unwrap();
-        let store = Store::open_in_memory().unwrap();
-        let manager =
-            SessionManager::new(config.clone(), registry, store, Arc::new(FakeAgentDriver))
-                .unwrap();
-        let app = build_router(Arc::new(AppState::new(config, auth, manager)));
-
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        TestServer {
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        MockServer {
             base_url: format!("http://{addr}"),
-            workspace_dir,
+            state,
             task,
         }
     }
 
-    async fn wait_for_state(client: &SchedulerClient, id: &str, state: SessionState) {
-        for _ in 0..300 {
-            let detail = client.get_session(id).await.unwrap();
-            if detail.record.state == state {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("session {id} did not reach state {state}");
-    }
+    #[tokio::test]
+    async fn roundtrips_all_plugin_store_session_and_sse_endpoints() {
+        let srv = spawn_mock().await;
+        let anon = SchedulerClient::new(format!("{}/", srv.base_url), None).unwrap();
+        assert_eq!(anon.health().await.unwrap().status, "ok");
+        assert!(matches!(
+            anon.list_plugins().await,
+            Err(CliError::Config(_))
+        ));
 
-    async fn wait_for_turn_finished(client: &SchedulerClient, id: &str) -> Vec<Event> {
-        for _ in 0..300 {
-            let events = client.list_events(id, 0, 500, false).await.unwrap().events;
-            if events
-                .iter()
-                .any(|event| matches!(event.body, EventBody::TurnFinished { .. }))
-            {
-                return events;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("session {id} never emitted turn.finished");
-    }
+        let bad = SchedulerClient::new(srv.base_url.clone(), Some("wrong".into())).unwrap();
+        assert!(matches!(
+            bad.list_plugins().await,
+            Err(CliError::Server { status: 401, .. })
+        ));
 
-    async fn read_sse_until(response: reqwest::Response, needle: &str) -> String {
-        let buffer = match tokio::time::timeout(Duration::from_secs(5), async move {
-            let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.expect("SSE chunk failed");
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                if buffer.contains(needle) {
-                    break;
-                }
-            }
-            buffer
-        })
-        .await
+        let c = SchedulerClient::new(srv.base_url.clone(), Some(TOKEN.into())).unwrap();
+        assert_eq!(c.list_plugins().await.unwrap().plugins.len(), 1);
+        let detail = c.get_plugin("p1", true, Some("/tmp")).await.unwrap();
+        assert_eq!(detail.plugin.id, "p1");
+        assert!(!c.disable_plugin("p1").await.unwrap().plugin.enabled);
+        assert!(c.enable_plugin("p1").await.unwrap().plugin.enabled);
+        let cfg = BTreeMap::from([("k".into(), json!(1))]);
+        c.update_plugin_config("p1", &cfg).await.unwrap();
+        assert_eq!(
+            srv.state.lock().unwrap().last_body,
+            Some(json!({"config":{"k":1}}))
+        );
+
+        c.import_plugin_zip(vec![1, 2, 3]).await.unwrap();
         {
-            Ok(buffer) => buffer,
-            Err(_) => panic!("timed out waiting for SSE payload containing {needle:?}"),
+            let g = srv.state.lock().unwrap();
+            assert_eq!(
+                (g.last_zip_len, g.last_ct.as_deref()),
+                (Some(3), Some("application/zip"))
+            );
+        }
+        c.install_plugin("p1", Some("0.2.0")).await.unwrap();
+        c.update_plugin("p1", None).await.unwrap();
+        let cancelled = c.cancel_plugin_operation("p1").await.unwrap();
+        assert_eq!(cancelled.install_state.stage, InstallStage::Cancelled);
+        let state = c.get_plugin_install_state("p1").await.unwrap();
+        assert_eq!(state.install_state.stage, InstallStage::Idle);
+        assert!(c.remove_plugin("p1", true).await.unwrap().purged_data);
+        assert_eq!(
+            c.list_store_plugins().await.unwrap().catalog.schema_version,
+            1
+        );
+
+        let req = CreateSessionRequest {
+            plugin_id: "p1".into(),
+            cwd: PathBuf::from("/tmp"),
+            ..CreateSessionRequest::default()
+        };
+        assert_eq!(c.create_session(&req).await.unwrap().record.plugin_id, "p1");
+        assert_eq!(c.list_sessions(None).await.unwrap().sessions.len(), 1);
+        assert!(matches!(
+            c.get_session("missing").await,
+            Err(CliError::Server { status: 404, .. })
+        ));
+        c.resume_session("s1", &ResumeSessionRequest::default())
+            .await
+            .unwrap();
+        let prompt = SendPromptRequest {
+            text: Some("hi".into()),
+            blocks: None,
+            queue: true,
+        };
+        assert_eq!(c.send_prompt("s1", &prompt).await.unwrap().turn, 1);
+        let steer = SteerRequest {
+            text: Some("pivot".into()),
+            blocks: None,
+        };
+        assert_eq!(
+            c.steer_session("s1", &steer).await.unwrap().outcome,
+            SteerOutcome::Injected
+        );
+        assert!(c.cancel_session("s1").await.unwrap().cancelled);
+        let perm = PermissionDecision {
+            option_id: None,
+            allow: true,
+            reason: None,
         };
         assert!(
-            buffer.contains(needle),
-            "SSE stream ended without {needle:?}; payload was: {buffer}"
+            c.answer_permission("s1", "perm-1", &perm)
+                .await
+                .unwrap()
+                .answered
         );
-        buffer
-    }
-
-    #[tokio::test]
-    async fn health_works_without_api_key() {
-        let server = spawn_test_server(2).await;
-        let client = SchedulerClient::new(format!("{}/", server.base_url), None).unwrap();
-        assert_eq!(client.base_url, server.base_url);
-        assert!(client.api_key.is_none());
-
-        let health = client.health().await.unwrap();
-        assert_eq!(health.status, "ok");
-        assert_eq!(health.service, "eucli-agent-scheduler");
-        assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(health.instance_suffix.as_deref(), Some("http-client-test"));
-        assert_eq!(health.active_sessions, 0);
-
-        // A whitespace-only key normalizes to "no key" and stays healthy.
-        let blank_key =
-            SchedulerClient::new(server.base_url.clone(), Some("   ".to_string())).unwrap();
-        assert!(blank_key.api_key.is_none());
-        assert_eq!(blank_key.health().await.unwrap().status, "ok");
-    }
-
-    #[tokio::test]
-    async fn authenticated_endpoints_reject_missing_or_wrong_key_with_server_error() {
-        let server = spawn_test_server(2).await;
-
-        let anonymous = SchedulerClient::new(server.base_url.clone(), None).unwrap();
-        match anonymous.list_agents().await.unwrap_err() {
-            CliError::Config(message) => {
-                assert!(message.contains("missing API key"), "{message}");
-            }
-            other => panic!("expected config error for a missing key, got {other:?}"),
-        }
-
-        let unauthorized =
-            SchedulerClient::new(server.base_url.clone(), Some("wrong-token".to_string())).unwrap();
-        match unauthorized.list_agents().await.unwrap_err() {
-            CliError::Server {
-                status,
-                code,
-                message,
-            } => {
-                assert_eq!(status, 401);
-                assert_eq!(code, "unauthorized");
-                assert!(message.contains("invalid bearer token"), "{message}");
-            }
-            other => panic!("expected 401 server error for a wrong key, got {other:?}"),
-        }
-
-        // `/health` remains public even when the client holds a bad key.
-        assert!(unauthorized.health().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn full_rest_client_roundtrip_and_sse_stream_open() {
-        let server = spawn_test_server(4).await;
-        let client =
-            SchedulerClient::new(server.base_url.clone(), Some(TEST_TOKEN.to_string())).unwrap();
-
-        let agents = client.list_agents().await.unwrap();
-        assert!(
-            agents.agents.iter().any(|agent| agent.id == "codex"),
-            "built-in agents must include codex"
-        );
-
-        let created = client
-            .create_session(&CreateSessionParams {
-                agent: "codex".to_string(),
-                cwd: server.workspace_dir.path().to_path_buf(),
-                name: Some("http client roundtrip".to_string()),
-                ..CreateSessionParams::default()
-            })
-            .await
-            .unwrap();
-        let id = created.record.id.clone();
-        assert_eq!(created.record.agent, "codex");
-        assert_eq!(created.record.state, SessionState::Starting);
-
-        wait_for_state(&client, &id, SessionState::Idle).await;
-
-        let sessions = client.list_sessions(None).await.unwrap();
-        assert!(
-            sessions
-                .sessions
-                .iter()
-                .any(|detail| detail.record.id == id)
-        );
-
-        let idle_sessions = client
-            .list_sessions(Some(SessionState::Idle))
-            .await
-            .unwrap();
-        assert!(
-            idle_sessions
-                .sessions
-                .iter()
-                .any(|detail| detail.record.id == id)
-        );
-
-        let detail = client.get_session(&id).await.unwrap();
-        assert_eq!(detail.record.id, id);
-        assert_eq!(detail.snapshot.state, SessionState::Idle);
-        assert_eq!(detail.queued_prompts, 0);
-
-        let enqueued = client.send_prompt(&id, "hello", false).await.unwrap();
-        assert_eq!(enqueued.turn, 1);
-        assert!(!enqueued.queued);
-        assert_eq!(enqueued.position, 0);
-
-        let events = wait_for_turn_finished(&client, &id).await;
-        wait_for_state(&client, &id, SessionState::Idle).await;
-
-        let event_types: Vec<&str> = events.iter().map(|event| event.body.event_type()).collect();
-        assert!(event_types.contains(&"session.started"));
-        assert!(event_types.contains(&"turn.started"));
-        assert!(event_types.contains(&"turn.finished"));
-        assert!(events.iter().all(|event| event.session_id == id));
-
-        let limited = client.list_events(&id, 0, 1, false).await.unwrap();
-        assert_eq!(limited.events.len(), 1);
-
-        let with_raw = client.list_events(&id, 0, 500, true).await.unwrap();
-        let raw_turn_started = with_raw
-            .events
-            .iter()
-            .find(|event| matches!(event.body, EventBody::TurnStarted { .. }))
-            .expect("turn.started event");
-        assert_eq!(raw_turn_started.raw, Some(json!({ "fake": true })));
-
-        let without_raw = client.list_events(&id, 0, 500, false).await.unwrap();
-        assert!(without_raw.events.iter().all(|event| event.raw.is_none()));
-
-        let last_seq = events.last().map(|event| event.seq).unwrap_or(0);
-        let after_last = client.list_events(&id, last_seq, 10, false).await.unwrap();
-        assert!(after_last.events.is_empty());
-
-        // A fresh stream replays the persisted history from seq 0.
-        let replay = client.open_event_stream(&id, 0).await.unwrap();
-        assert!(replay.status().is_success());
-        let content_type = replay
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        assert!(
-            content_type.starts_with("text/event-stream"),
-            "unexpected content type: {content_type}"
-        );
-        let replay_payload = read_sse_until(replay, "turn.finished").await;
-        assert!(replay_payload.contains("event: session.started"));
-        assert!(replay_payload.contains("data:"));
-
-        // A cursor-based stream only yields events after `after_seq`.
-        let live = client.open_event_stream(&id, last_seq).await.unwrap();
-        let second = client.send_prompt(&id, "again", false).await.unwrap();
-        assert_eq!(second.turn, 2);
-        let live_payload = read_sse_until(live, "\"turn\":2").await;
-        assert!(
-            !live_payload.contains("session.started"),
-            "cursor stream leaked replayed history: {live_payload}"
-        );
-
-        let cancelled = client.cancel_session(&id).await.unwrap();
-        assert!(cancelled.cancelled);
-
-        let deleted = client.delete_session(&id, true).await.unwrap();
-        assert!(deleted.stopped);
-        assert!(deleted.purged);
-
-        match client.get_session(&id).await.unwrap_err() {
-            CliError::Server {
-                status,
-                code,
-                message,
-            } => {
-                assert_eq!(status, 404);
-                assert_eq!(code, "not_found");
-                assert!(message.contains(&id), "{message}");
-            }
-            other => panic!("expected 404 after purge, got {other:?}"),
-        }
-
-        match client.get_session("does-not-exist").await.unwrap_err() {
-            CliError::Server { status, code, .. } => {
-                assert_eq!(status, 404);
-                assert_eq!(code, "not_found");
-            }
-            other => panic!("expected 404 for an unknown session, got {other:?}"),
-        }
-
-        match client
-            .delete_session("does-not-exist", false)
-            .await
-            .unwrap_err()
-        {
-            CliError::Server { status, code, .. } => {
-                assert_eq!(status, 404);
-                assert_eq!(code, "not_found");
-            }
-            other => panic!("expected 404 deleting an unknown session, got {other:?}"),
-        }
-
-        match client
-            .open_event_stream("does-not-exist", 0)
-            .await
-            .unwrap_err()
-        {
-            CliError::Server { status, code, .. } => {
-                assert_eq!(status, 404);
-                assert_eq!(code, "not_found");
-            }
-            other => panic!("expected 404 streaming an unknown session, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_base_urls_and_normalizes_valid_ones() {
-        assert!(matches!(
-            SchedulerClient::new("", None),
-            Err(CliError::Config(_))
-        ));
-        assert!(matches!(
-            SchedulerClient::new("   ", None),
-            Err(CliError::Config(_))
-        ));
-        assert!(matches!(
-            SchedulerClient::new("ftp://example.com", None),
-            Err(CliError::Config(_))
-        ));
-        assert!(matches!(
-            SchedulerClient::new("http://example.com?x=1", None),
-            Err(CliError::Config(_))
-        ));
-
-        let client = SchedulerClient::new("  http://127.0.0.1:9380///  ", None).unwrap();
-        assert_eq!(client.base_url, "http://127.0.0.1:9380");
+        let sub = ElicitationSubmission {
+            status: ElicitationStatus::Submitted,
+            answers: BTreeMap::new(),
+        };
         assert_eq!(
-            client.v1_endpoint(&["sessions", "abc"]),
-            "http://127.0.0.1:9380/v1/sessions/abc"
+            c.answer_elicitation("s1", "elic-1", &sub)
+                .await
+                .unwrap()
+                .status,
+            ElicitationStatus::Submitted
         );
+        assert!(
+            c.list_events("s1", 0, 10, false)
+                .await
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        let resp = c.open_event_stream("s1", 4).await.unwrap();
+        let body: Vec<u8> = resp
+            .bytes_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flat_map(|c| c.unwrap().to_vec())
+            .collect();
+        assert!(String::from_utf8_lossy(&body).contains("message.delta"));
+        assert_eq!(
+            srv.state.lock().unwrap().last_event_id.as_deref(),
+            Some("4")
+        );
+        assert!(c.delete_session("s1", true).await.unwrap().purged);
     }
 
     #[test]
-    fn identifiers_are_validated_and_percent_encoded() {
-        assert_eq!(encode_path_segment("abc-123_.~"), "abc-123_.~");
-        assert_eq!(encode_path_segment("a/b c%d"), "a%2Fb%20c%25d");
-        assert_eq!(encode_path_segment("会话"), "%E4%BC%9A%E8%AF%9D");
-
-        assert!(validate_identifier("", "session id").is_err());
-        assert!(validate_identifier("   ", "session id").is_err());
-        assert!(validate_identifier(".", "session id").is_err());
-        assert!(validate_identifier("..", "session id").is_err());
-        assert_eq!(validate_identifier("abc", "session id").unwrap(), "abc");
+    fn validates_urls_and_path_segments() {
+        for bad in ["", "   ", "ftp://example.com", "http://example.com?x=1"] {
+            assert!(matches!(
+                SchedulerClient::new(bad, None),
+                Err(CliError::Config(_))
+            ));
+        }
+        assert_eq!(encode_segment("a/b c%d"), "a%2Fb%20c%25d");
+        assert!(validate_identifier("", "plugin id").is_err());
+        assert!(validate_identifier("..", "plugin id").is_err());
     }
 }

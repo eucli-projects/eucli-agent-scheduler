@@ -2,18 +2,22 @@
 //!
 //! This module owns the error model, exit-code conventions, and JSON output
 //! helpers that every CLI submodule builds on. Keeping them here ensures the
-//! binary surface stays consistent across configuration, HTTP, and SSE layers.
+//! binary surface stays consistent across configuration, HTTP, SSE, and
+//! command layers.
 
 pub mod commands;
 pub mod config;
 pub mod http;
+pub mod plugin_cmd;
+pub mod session_cmd;
 pub mod sse;
 
 /// Successful command completion.
 pub const EXIT_OK: u8 = 0;
 /// Command-line, configuration, transport, or server-side failure.
 pub const EXIT_ERROR: u8 = 1;
-/// A `prompt --wait` / `watch` turn failed, the session died, or it timed out.
+/// A `session prompt --wait` / `session watch` turn failed, the session died,
+/// or it timed out.
 pub const EXIT_WAIT_FAILED: u8 = 2;
 
 /// Unified error type for every `eucli-as` failure path.
@@ -95,7 +99,7 @@ pub fn format_json(value: &impl serde::Serialize, pretty: bool) -> Result<String
     }
 }
 
-/// Write a value as a single JSON line and flush the writer.
+/// Write a value as a single JSON document followed by a newline and flush.
 pub fn write_json(
     writer: &mut impl std::io::Write,
     value: &impl serde::Serialize,

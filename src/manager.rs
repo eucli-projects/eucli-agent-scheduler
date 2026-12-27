@@ -1,27 +1,35 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::agents::AgentRegistry;
+use crate::attachments::{AttachmentError, AttachmentStore};
 use crate::config::ServerConfig;
-use crate::driver::{AgentDriver, DriverError, DriverLaunchConfig, PermissionDecision};
-use crate::event::{Event, PermissionPolicy, ProgressSnapshot, SessionState};
+use crate::driver::{
+    AgentDriver, DriverContentBlock, DriverError, DriverLaunchConfig, PermissionDecision,
+};
+use crate::event::{
+    ElicitationSubmission, Event, PermissionPolicy, ProgressSnapshot, PromptInputBlock,
+    SessionState, StoredContentBlock,
+};
+use crate::plugin::host::{PluginHealth, PluginHost, PluginSummary};
 use crate::session::{
     PromptEnqueueResult, SessionDetail, SessionError, SessionHandle, SessionSubscription,
-    load_detail_from_store, replay_events_subscription,
+    SteerResult, load_detail_from_store, replay_events_subscription,
 };
 use crate::store::{NewSessionRecord, Store, StoreError};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateSessionParams {
-    pub agent: String,
+    #[serde(alias = "agent")]
+    pub plugin_id: String,
     pub cwd: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,10 +44,51 @@ pub struct CreateSessionParams {
     pub env: BTreeMap<String, String>,
 }
 
+impl CreateSessionParams {
+    /// Merges optional legacy shorthands (`model`, `effort`, `mode`) into
+    /// `options` when the corresponding key is not already present.
+    pub fn resolved_options(&self) -> BTreeMap<String, Value> {
+        let mut merged = self.options.clone();
+        for (key, shorthand) in [
+            ("model", &self.model),
+            ("effort", &self.effort),
+            ("mode", &self.mode),
+        ] {
+            if !merged.contains_key(key)
+                && let Some(val) = shorthand
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                merged.insert(key.to_string(), Value::String(val.to_string()));
+            }
+        }
+        merged
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResumeSessionParams {
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<PermissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Error)]
 pub enum ManagerError {
-    #[error("unknown agent: {0}")]
-    UnknownAgent(String),
+    #[error("unknown plugin: {0}")]
+    UnknownPlugin(String),
+    #[error("plugin unavailable: {0}")]
+    PluginUnavailable(String),
+    #[error("unsupported capability: {0}")]
+    UnsupportedCapability(String),
+    #[error("attachment error: {0}")]
+    Attachment(#[from] AttachmentError),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("session not found: {0}")]
@@ -65,13 +114,22 @@ impl From<SessionError> for ManagerError {
     fn from(err: SessionError) -> Self {
         match err {
             SessionError::NotFound(id) => Self::NotFound(id),
-            SessionError::PermissionNotFound(req_id) => {
+            SessionError::PermissionNotFound(req_id)
+            | SessionError::Driver(DriverError::PermissionNotFound(req_id)) => {
                 Self::NotFound(format!("permission request not found: {req_id}"))
             }
-            SessionError::InvalidState(msg) | SessionError::Busy(msg) => Self::Conflict(msg),
-            SessionError::Driver(DriverError::PermissionNotFound(req_id)) => {
-                Self::NotFound(format!("permission request not found: {req_id}"))
+            SessionError::ElicitationNotFound(req_id)
+            | SessionError::Driver(DriverError::ElicitationNotFound(req_id)) => {
+                Self::NotFound(format!("elicitation request not found: {req_id}"))
             }
+            SessionError::UnsupportedCapability(msg)
+            | SessionError::Driver(DriverError::UnsupportedCapability(msg)) => {
+                Self::UnsupportedCapability(msg)
+            }
+            SessionError::InvalidInput(msg) => Self::InvalidInput(msg),
+            SessionError::InvalidState(msg)
+            | SessionError::Busy(msg)
+            | SessionError::Driver(DriverError::InvalidState(msg)) => Self::Conflict(msg),
             SessionError::Driver(DriverError::Closed) => {
                 Self::Conflict("session driver closed".to_string())
             }
@@ -83,12 +141,19 @@ impl From<SessionError> for ManagerError {
 }
 
 #[derive(Clone)]
+struct ActiveSession {
+    plugin_id: String,
+    handle: SessionHandle,
+}
+
+#[derive(Clone)]
 pub struct SessionManager {
     config: ServerConfig,
-    registry: Arc<RwLock<AgentRegistry>>,
+    plugin_host: PluginHost,
+    attachments: AttachmentStore,
     store: Store,
     driver: Arc<dyn AgentDriver>,
-    active: Arc<Mutex<HashMap<String, SessionHandle>>>,
+    active: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
 impl std::fmt::Debug for SessionManager {
@@ -100,10 +165,11 @@ impl std::fmt::Debug for SessionManager {
 }
 
 impl SessionManager {
-    /// Creates a new `SessionManager` and hydrates/cleans up stale active sessions from `store`.
+    /// Creates a new `SessionManager` and hydrates stale active sessions from `store`.
     pub fn new(
         config: ServerConfig,
-        registry: AgentRegistry,
+        plugin_host: PluginHost,
+        attachments: AttachmentStore,
         store: Store,
         driver: Arc<dyn AgentDriver>,
     ) -> Result<Self, ManagerError> {
@@ -113,31 +179,27 @@ impl SessionManager {
         }
         Ok(Self {
             config,
-            registry: Arc::new(RwLock::new(registry)),
+            plugin_host,
+            attachments,
             store,
             driver,
             active: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    pub fn update_registry(&self, registry: AgentRegistry) {
-        if let Ok(mut guard) = self.registry.write() {
-            *guard = registry;
-        }
+    pub fn plugin_host(&self) -> &PluginHost {
+        &self.plugin_host
     }
 
-    pub fn registry(&self) -> AgentRegistry {
-        self.registry
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone())
+    pub fn attachments(&self) -> &AttachmentStore {
+        &self.attachments
     }
 
     pub fn active_count(&self) -> usize {
         let Ok(mut guard) = self.active.lock() else {
             return 0;
         };
-        guard.retain(|_, handle| !handle.is_finished());
+        guard.retain(|_, entry| !entry.handle.is_finished());
         guard.len()
     }
 
@@ -145,30 +207,9 @@ impl SessionManager {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionDetail, ManagerError> {
-        let agent_spec = {
-            let guard = self
-                .registry
-                .read()
-                .map_err(|_| ManagerError::Internal("agent registry lock poisoned".to_string()))?;
-            guard
-                .get(&params.agent)
-                .cloned()
-                .ok_or_else(|| ManagerError::UnknownAgent(params.agent.clone()))?
-        };
-
-        let abs_cwd = std::path::absolute(&params.cwd).map_err(|err| {
-            ManagerError::InvalidInput(format!(
-                "invalid working directory '{}': {err}",
-                params.cwd.display()
-            ))
-        })?;
-        if !abs_cwd.is_dir() {
-            return Err(ManagerError::InvalidInput(format!(
-                "working directory does not exist or is not a directory: {}",
-                abs_cwd.display()
-            )));
-        }
-
+        let plugin = self.require_ready_plugin(&params.plugin_id)?;
+        let abs_cwd = validate_cwd(&params.cwd)?;
+        let options = params.resolved_options();
         let permission_policy = params.permission_policy.unwrap_or_default();
         let idle_ttl_secs = params
             .idle_ttl_secs
@@ -177,34 +218,29 @@ impl SessionManager {
 
         let new_record = NewSessionRecord {
             id: session_id.clone(),
-            agent: agent_spec.id.clone(),
+            plugin_id: plugin.id.clone(),
             cwd: abs_cwd.to_string_lossy().into_owned(),
             state: SessionState::Starting,
-            model: params.model.clone(),
-            effort: params.effort.clone(),
-            mode: params.mode.clone(),
+            options: options.clone(),
             permission_policy,
             idle_ttl_secs,
         };
-
         let launch_cfg = DriverLaunchConfig {
             session_id: session_id.clone(),
-            agent_spec,
+            plugin_id: plugin.id.clone(),
             cwd: abs_cwd,
-            model: params.model,
-            effort: params.effort,
-            mode: params.mode,
+            resume: false,
+            external_session_id: None,
+            options,
             permission_policy,
             permission_timeout_secs: self.config.default_permission_timeout_secs,
+            elicitation_timeout_secs: self.config.default_elicitation_timeout_secs,
             env: params.env,
         };
 
         let (record, handle) = {
-            let mut active = self
-                .active
-                .lock()
-                .map_err(|_| ManagerError::Internal("active sessions lock poisoned".to_string()))?;
-            active.retain(|_, h| !h.is_finished());
+            let mut active = self.lock_active()?;
+            active.retain(|_, entry| !entry.handle.is_finished());
             if active.len() >= self.config.max_concurrent_sessions {
                 return Err(ManagerError::CapacityReached {
                     max: self.config.max_concurrent_sessions,
@@ -219,23 +255,17 @@ impl SessionManager {
                 Arc::clone(&self.driver),
                 idle_ttl_secs,
             );
-            active.insert(session_id.clone(), handle.clone());
+            active.insert(
+                session_id.clone(),
+                ActiveSession {
+                    plugin_id: plugin.id,
+                    handle: handle.clone(),
+                },
+            );
             (record, handle)
         };
 
-        // Reap finished session handle asynchronously so active_count stays accurate.
-        let active_weak = Arc::downgrade(&self.active);
-        let sid = session_id;
-        let watch_handle = handle;
-        tokio::spawn(async move {
-            watch_handle.wait_finished().await;
-            if let Some(active) = active_weak.upgrade()
-                && let Ok(mut guard) = active.lock()
-                && guard.get(&sid).is_some_and(SessionHandle::is_finished)
-            {
-                guard.remove(&sid);
-            }
-        });
+        self.spawn_reaper(session_id, handle);
 
         let mut snapshot = ProgressSnapshot::default();
         snapshot.state = record.state;
@@ -246,18 +276,296 @@ impl SessionManager {
         })
     }
 
+    pub async fn resume_session(
+        &self,
+        session_id: &str,
+        params: ResumeSessionParams,
+    ) -> Result<SessionDetail, ManagerError> {
+        if self.get_active_entry(session_id)?.is_some() {
+            return Err(ManagerError::Conflict(format!(
+                "session '{session_id}' is already active"
+            )));
+        }
+
+        let mut record = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| ManagerError::NotFound(session_id.to_string()))?;
+
+        let plugin = self.require_ready_plugin(&record.plugin_id)?;
+        if !plugin.capabilities.resume {
+            return Err(ManagerError::UnsupportedCapability(format!(
+                "plugin '{}' does not support session resume",
+                record.plugin_id
+            )));
+        }
+        if record
+            .external_session_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(ManagerError::Conflict(format!(
+                "session '{session_id}' has no external_session_id and cannot be resumed"
+            )));
+        }
+
+        let abs_cwd = validate_cwd(&PathBuf::from(&record.cwd))?;
+        let has_option_updates = !params.options.is_empty();
+        let mut merged_options = record.options.clone();
+        merged_options.extend(params.options);
+        let permission_policy = params.permission_policy.unwrap_or(record.permission_policy);
+        let idle_ttl_secs = params.idle_ttl_secs.unwrap_or(record.idle_ttl_secs);
+
+        let launch_cfg = DriverLaunchConfig {
+            session_id: record.id.clone(),
+            plugin_id: record.plugin_id.clone(),
+            cwd: abs_cwd,
+            resume: true,
+            external_session_id: record.external_session_id.clone(),
+            options: merged_options.clone(),
+            permission_policy,
+            permission_timeout_secs: self.config.default_permission_timeout_secs,
+            elicitation_timeout_secs: self.config.default_elicitation_timeout_secs,
+            env: params.env,
+        };
+
+        let handle = {
+            let mut active = self.lock_active()?;
+            active.retain(|_, entry| !entry.handle.is_finished());
+            if active.contains_key(session_id) {
+                return Err(ManagerError::Conflict(format!(
+                    "session '{session_id}' is already active"
+                )));
+            }
+            if active.len() >= self.config.max_concurrent_sessions {
+                return Err(ManagerError::CapacityReached {
+                    max: self.config.max_concurrent_sessions,
+                });
+            }
+            if has_option_updates {
+                self.store
+                    .update_session_options(session_id, &merged_options)?;
+                record.options = merged_options;
+            }
+            let handle = SessionHandle::spawn(
+                record.clone(),
+                launch_cfg,
+                self.store.clone(),
+                Arc::clone(&self.driver),
+                idle_ttl_secs,
+            );
+            active.insert(
+                session_id.to_string(),
+                ActiveSession {
+                    plugin_id: record.plugin_id,
+                    handle: handle.clone(),
+                },
+            );
+            handle
+        };
+
+        self.spawn_reaper(session_id.to_string(), handle.clone());
+        match handle.detail().await {
+            Ok(detail) => Ok(detail),
+            Err(_) => load_detail_from_store(&self.store, session_id).map_err(ManagerError::from),
+        }
+    }
+
+    pub fn resolve_prompt_blocks(
+        &self,
+        plugin_id: &str,
+        blocks: Vec<PromptInputBlock>,
+    ) -> Result<(Vec<StoredContentBlock>, Vec<DriverContentBlock>), ManagerError> {
+        if blocks.is_empty() {
+            return Err(ManagerError::InvalidInput(
+                "prompt must contain at least one content block".to_string(),
+            ));
+        }
+
+        let has_image = blocks.iter().any(|b| {
+            matches!(
+                b,
+                PromptInputBlock::Image { .. } | PromptInputBlock::ImageAttachment { .. }
+            )
+        });
+        if has_image {
+            let plugin = self
+                .plugin_host
+                .get_plugin(plugin_id)
+                .ok_or_else(|| ManagerError::UnknownPlugin(plugin_id.to_string()))?;
+            if !plugin.capabilities.multimodal_image {
+                return Err(ManagerError::UnsupportedCapability(format!(
+                    "plugin '{plugin_id}' does not support multimodal image input"
+                )));
+            }
+        }
+
+        let mut stored_blocks = Vec::with_capacity(blocks.len());
+        let mut driver_blocks = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            match block {
+                PromptInputBlock::Text { text } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    stored_blocks.push(StoredContentBlock::Text { text: text.clone() });
+                    driver_blocks.push(DriverContentBlock::Text { text });
+                }
+                PromptInputBlock::Image {
+                    mime_type,
+                    data_base64,
+                    filename,
+                } => {
+                    let stored = self
+                        .attachments
+                        .put_base64(&mime_type, &data_base64, filename)?;
+                    self.store.upsert_attachment_record(&stored)?;
+                    stored_blocks.push(StoredContentBlock::Image {
+                        attachment_id: stored.id,
+                        mime_type: stored.mime_type.clone(),
+                        size_bytes: stored.size_bytes,
+                        filename: stored.filename.clone(),
+                    });
+                    driver_blocks.push(DriverContentBlock::Image {
+                        mime_type: stored.mime_type,
+                        data_base64: data_base64.trim().to_string(),
+                        filename: stored.filename,
+                    });
+                }
+                PromptInputBlock::ImageAttachment { attachment_id } => {
+                    let (meta, data_base64) = self.attachments.read_base64(&attachment_id)?;
+                    self.store.upsert_attachment_record(&meta)?;
+                    stored_blocks.push(StoredContentBlock::Image {
+                        attachment_id: meta.id,
+                        mime_type: meta.mime_type.clone(),
+                        size_bytes: meta.size_bytes,
+                        filename: meta.filename.clone(),
+                    });
+                    driver_blocks.push(DriverContentBlock::Image {
+                        mime_type: meta.mime_type,
+                        data_base64,
+                        filename: meta.filename,
+                    });
+                }
+                PromptInputBlock::Resource {
+                    uri,
+                    mime_type,
+                    text,
+                } => {
+                    if uri.trim().is_empty() {
+                        return Err(ManagerError::InvalidInput(
+                            "resource block uri must not be empty".to_string(),
+                        ));
+                    }
+                    stored_blocks.push(StoredContentBlock::Resource {
+                        uri: uri.clone(),
+                        mime_type: mime_type.clone(),
+                        text: text.clone(),
+                    });
+                    driver_blocks.push(DriverContentBlock::Resource {
+                        uri,
+                        mime_type,
+                        text,
+                    });
+                }
+            }
+        }
+
+        if stored_blocks.is_empty() {
+            return Err(ManagerError::InvalidInput(
+                "prompt must contain at least one non-empty content block".to_string(),
+            ));
+        }
+        Ok((stored_blocks, driver_blocks))
+    }
+
+    pub async fn send_prompt(
+        &self,
+        session_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        allow_queue: bool,
+    ) -> Result<PromptEnqueueResult, ManagerError> {
+        let entry = self.require_active_entry(session_id, "accept prompts")?;
+        let (stored_blocks, driver_blocks) =
+            self.resolve_prompt_blocks(&entry.plugin_id, blocks)?;
+        entry
+            .handle
+            .prompt(stored_blocks, driver_blocks, allow_queue)
+            .await
+            .map_err(ManagerError::from)
+    }
+
+    pub async fn steer_session(
+        &self,
+        session_id: &str,
+        blocks: Vec<PromptInputBlock>,
+    ) -> Result<SteerResult, ManagerError> {
+        let entry = self.require_active_entry(session_id, "be steered")?;
+        let plugin = self
+            .plugin_host
+            .get_plugin(&entry.plugin_id)
+            .ok_or_else(|| ManagerError::UnknownPlugin(entry.plugin_id.clone()))?;
+        if !plugin.capabilities.steering {
+            return Err(ManagerError::UnsupportedCapability(format!(
+                "plugin '{}' does not support steering",
+                entry.plugin_id
+            )));
+        }
+
+        let (stored_blocks, driver_blocks) =
+            self.resolve_prompt_blocks(&entry.plugin_id, blocks)?;
+        entry
+            .handle
+            .steer(stored_blocks, driver_blocks)
+            .await
+            .map_err(ManagerError::from)
+    }
+
+    pub async fn cancel_session(&self, id: &str) -> Result<(), ManagerError> {
+        let entry = self.require_active_entry(id, "be cancelled")?;
+        entry.handle.cancel().await.map_err(ManagerError::from)
+    }
+
+    pub async fn answer_permission(
+        &self,
+        id: &str,
+        req_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), ManagerError> {
+        let entry = self.require_active_entry(id, "answer permissions")?;
+        entry
+            .handle
+            .answer_permission(req_id.to_string(), decision)
+            .await
+            .map_err(ManagerError::from)
+    }
+
+    pub async fn answer_elicitation(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        submission: ElicitationSubmission,
+    ) -> Result<(), ManagerError> {
+        let entry = self.require_active_entry(session_id, "answer elicitations")?;
+        entry
+            .handle
+            .answer_elicitation(request_id.to_string(), submission)
+            .await
+            .map_err(ManagerError::from)
+    }
+
     pub async fn list_sessions(
         &self,
         state_filter: Option<SessionState>,
     ) -> Result<Vec<SessionDetail>, ManagerError> {
         let records = self.store.list_sessions(None)?;
         let active_handles: HashMap<String, SessionHandle> = {
-            let mut guard = self
-                .active
-                .lock()
-                .map_err(|_| ManagerError::Internal("active sessions lock poisoned".to_string()))?;
-            guard.retain(|_, h| !h.is_finished());
-            guard.clone()
+            let mut guard = self.lock_active()?;
+            guard.retain(|_, entry| !entry.handle.is_finished());
+            guard
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.handle.clone()))
+                .collect()
         };
 
         let mut details = Vec::with_capacity(records.len());
@@ -270,86 +578,21 @@ impl SessionManager {
             } else {
                 load_detail_from_store(&self.store, &record.id)?
             };
-
-            if let Some(filter) = state_filter
-                && detail.record.state != filter
-            {
+            if state_filter.is_some_and(|filter| detail.record.state != filter) {
                 continue;
             }
             details.push(detail);
         }
-
         Ok(details)
     }
 
     pub async fn get_session(&self, id: &str) -> Result<SessionDetail, ManagerError> {
-        if let Some(handle) = self.get_active_handle(id)?
-            && let Ok(detail) = handle.detail().await
+        if let Some(entry) = self.get_active_entry(id)?
+            && let Ok(detail) = entry.handle.detail().await
         {
             return Ok(detail);
         }
         load_detail_from_store(&self.store, id).map_err(ManagerError::from)
-    }
-
-    pub async fn send_prompt(
-        &self,
-        id: &str,
-        prompt: String,
-        allow_queue: bool,
-    ) -> Result<PromptEnqueueResult, ManagerError> {
-        if let Some(handle) = self.get_active_handle(id)? {
-            return handle
-                .send_prompt(prompt, allow_queue)
-                .await
-                .map_err(ManagerError::from);
-        }
-
-        let record = self
-            .store
-            .get_session(id)?
-            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-        Err(ManagerError::Conflict(format!(
-            "session '{id}' is in state '{}' and cannot accept prompts",
-            record.state
-        )))
-    }
-
-    pub async fn cancel_session(&self, id: &str) -> Result<(), ManagerError> {
-        if let Some(handle) = self.get_active_handle(id)? {
-            return handle.cancel().await.map_err(ManagerError::from);
-        }
-
-        let record = self
-            .store
-            .get_session(id)?
-            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-        Err(ManagerError::Conflict(format!(
-            "session '{id}' is in state '{}' and cannot be cancelled",
-            record.state
-        )))
-    }
-
-    pub async fn answer_permission(
-        &self,
-        id: &str,
-        req_id: &str,
-        decision: PermissionDecision,
-    ) -> Result<(), ManagerError> {
-        if let Some(handle) = self.get_active_handle(id)? {
-            return handle
-                .answer_permission(req_id.to_string(), decision)
-                .await
-                .map_err(ManagerError::from);
-        }
-
-        let record = self
-            .store
-            .get_session(id)?
-            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
-        Err(ManagerError::Conflict(format!(
-            "session '{id}' is in state '{}' and cannot answer permissions",
-            record.state
-        )))
     }
 
     pub async fn list_events(
@@ -370,43 +613,69 @@ impl SessionManager {
         id: &str,
         after_seq: u64,
     ) -> Result<SessionSubscription, ManagerError> {
-        if let Some(handle) = self.get_active_handle(id)?
-            && let Ok(sub) = handle.subscribe_from(after_seq).await
+        if let Some(entry) = self.get_active_entry(id)?
+            && let Ok(sub) = entry.handle.subscribe_from(after_seq).await
         {
             return Ok(sub);
         }
-
         if self.store.get_session(id)?.is_none() {
             return Err(ManagerError::NotFound(id.to_string()));
         }
-
         Ok(replay_events_subscription(
-            self.store.clone(),
+            &self.store,
             id.to_string(),
             after_seq,
+            None,
         ))
     }
 
-    pub async fn stop_and_delete_session(&self, id: &str, purge: bool) -> Result<(), ManagerError> {
-        let active_handle = {
-            let mut guard = self
-                .active
-                .lock()
-                .map_err(|_| ManagerError::Internal("active sessions lock poisoned".to_string()))?;
-            guard.remove(id)
-        };
-
+    pub async fn delete_session(&self, id: &str, purge: bool) -> Result<(), ManagerError> {
+        let active_handle = self.lock_active()?.remove(id).map(|entry| entry.handle);
         if let Some(handle) = active_handle {
             let _ = handle.stop("session stopped").await;
         } else if self.store.get_session(id)?.is_none() {
             return Err(ManagerError::NotFound(id.to_string()));
         }
-
         if purge {
             self.store.delete_session(id)?;
         }
-
         Ok(())
+    }
+
+    /// Stops all active sessions belonging to `plugin_id` and waits for them to finish.
+    pub async fn drain_sessions_for_plugin(&self, plugin_id: &str) -> Result<usize, ManagerError> {
+        let matching: Vec<SessionHandle> = {
+            let mut guard = self.lock_active()?;
+            guard.retain(|_, entry| !entry.handle.is_finished());
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.plugin_id == plugin_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guard.remove(&id).map(|entry| entry.handle))
+                .collect()
+        };
+
+        let count = matching.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let reason = format!("plugin '{plugin_id}' drained");
+        let tasks: Vec<_> = matching
+            .into_iter()
+            .map(|handle| {
+                let stop_reason = reason.clone();
+                tokio::spawn(async move {
+                    let _ = handle.stop(stop_reason).await;
+                })
+            })
+            .collect();
+        for task in tasks {
+            let _ = task.await;
+        }
+        Ok(count)
     }
 
     /// Gracefully stops all active sessions and waits for their drivers/actors to exit.
@@ -415,26 +684,120 @@ impl SessionManager {
             let Ok(mut guard) = self.active.lock() else {
                 return;
             };
-            guard.drain().map(|(_, handle)| handle).collect()
+            guard.drain().map(|(_, entry)| entry.handle).collect()
         };
-
         for handle in handles {
             let _ = handle.stop("server shutdown").await;
         }
     }
 
-    fn get_active_handle(&self, id: &str) -> Result<Option<SessionHandle>, ManagerError> {
-        let mut guard = self
-            .active
+    fn require_ready_plugin(&self, plugin_id: &str) -> Result<PluginSummary, ManagerError> {
+        let summary = self
+            .plugin_host
+            .get_plugin(plugin_id)
+            .ok_or_else(|| ManagerError::UnknownPlugin(plugin_id.to_string()))?;
+        if !summary.enabled {
+            return Err(ManagerError::PluginUnavailable(format!(
+                "plugin '{plugin_id}' is disabled"
+            )));
+        }
+        match &summary.health {
+            PluginHealth::Ready => Ok(summary),
+            PluginHealth::Disabled => Err(ManagerError::PluginUnavailable(format!(
+                "plugin '{plugin_id}' is disabled"
+            ))),
+            PluginHealth::Unavailable { reason } => Err(ManagerError::PluginUnavailable(format!(
+                "plugin '{plugin_id}' is unavailable: {reason}"
+            ))),
+        }
+    }
+
+    fn require_active_entry(&self, id: &str, action: &str) -> Result<ActiveSession, ManagerError> {
+        if let Some(entry) = self.get_active_entry(id)? {
+            return Ok(entry);
+        }
+        let record = self
+            .store
+            .get_session(id)?
+            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+        Err(ManagerError::Conflict(format!(
+            "session '{id}' is in state '{}' and cannot {action}",
+            record.state
+        )))
+    }
+
+    fn lock_active(&self) -> Result<MutexGuard<'_, HashMap<String, ActiveSession>>, ManagerError> {
+        self.active
             .lock()
-            .map_err(|_| ManagerError::Internal("active sessions lock poisoned".to_string()))?;
+            .map_err(|_| ManagerError::Internal("active sessions lock poisoned".to_string()))
+    }
+
+    fn get_active_entry(&self, id: &str) -> Result<Option<ActiveSession>, ManagerError> {
+        let mut guard = self.lock_active()?;
         match guard.get(id) {
-            Some(handle) if !handle.is_finished() => Ok(Some(handle.clone())),
+            Some(entry) if !entry.handle.is_finished() => Ok(Some(entry.clone())),
             Some(_) => {
                 guard.remove(id);
                 Ok(None)
             }
             None => Ok(None),
         }
+    }
+
+    fn spawn_reaper(&self, session_id: String, handle: SessionHandle) {
+        let active_weak = Arc::downgrade(&self.active);
+        tokio::spawn(async move {
+            handle.wait_finished().await;
+            if let Some(active) = active_weak.upgrade()
+                && let Ok(mut guard) = active.lock()
+                && guard
+                    .get(&session_id)
+                    .is_some_and(|entry| entry.handle.is_finished())
+            {
+                guard.remove(&session_id);
+            }
+        });
+    }
+}
+
+fn validate_cwd(cwd: &Path) -> Result<PathBuf, ManagerError> {
+    let abs_cwd = std::path::absolute(cwd).map_err(|err| {
+        ManagerError::InvalidInput(format!(
+            "invalid working directory '{}': {err}",
+            cwd.display()
+        ))
+    })?;
+    if !abs_cwd.is_dir() {
+        return Err(ManagerError::InvalidInput(format!(
+            "working directory does not exist or is not a directory: {}",
+            abs_cwd.display()
+        )));
+    }
+    Ok(abs_cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_session_params_merges_shorthands_without_overriding_options() {
+        let params: CreateSessionParams = serde_json::from_value(json!({
+            "agent": "mock-plugin",
+            "cwd": "/tmp",
+            "options": { "model": "explicit-model", "custom": 42 },
+            "model": "shorthand-model",
+            "effort": "high",
+            "mode": "plan"
+        }))
+        .unwrap();
+
+        assert_eq!(params.plugin_id, "mock-plugin");
+        let resolved = params.resolved_options();
+        assert_eq!(resolved.get("model"), Some(&json!("explicit-model")));
+        assert_eq!(resolved.get("effort"), Some(&json!("high")));
+        assert_eq!(resolved.get("mode"), Some(&json!("plan")));
+        assert_eq!(resolved.get("custom"), Some(&json!(42)));
     }
 }

@@ -1,17 +1,21 @@
 # eucli-agent-scheduler
 
-基于 Rust + ACP（[Agent Client Protocol](https://agentclientprotocol.com/)）的轻量纯 ACP Agent 调度服务器与配套命令行客户端 `eucli-as`（MIT 开源，单二进制零外部服务依赖）。
+基于 Rust 与自研中央插件协议的轻量多 Agent 调度服务器与配套命令行客户端 `eucli-as`（MIT 开源，双二进制物理拆离、零外部运行服务依赖）。
 
 **职责边界**
-- 负责：以纯 ACP 结构化 JSON-RPC 2.0（stdio）管理子进程与会话生命周期，通过 SQLite WAL 持久化事件流并提供 SSE 断点续传与权限审批控制；配套提供纯显式配置、JSON 输出的客户端 `eucli-as`。
-- 不负责：终端抓屏、容器沙盒或代管外部 Agent 二进制安装；`eucli-as` 与服务端完全解耦，绝不读取服务端配置文件。
+- **微内核调度中心**：核心服务器彻底不内置具体 Agent 或第三方协议（如 ACP、各家私有 CLI/SDK），仅通过标准化的子进程管道中央插件协议托管外部独立插件，统一负责会话生命周期、历史恢复、多模态图片附件、运行中插话、权限审批、表单提问、SQLite WAL 持久化、SSE 断点续传与静态插件商店激活流水线。
+- **解耦薄客户端**：`eucli-as` 为独立单二进制客户端，仅通过显式配置的 HTTP/SSE 契约调用服务端，绝不读取服务端本机文件，也不在后台拉起服务端进程。
+- **明确不负责**：容器沙盒、终端抓屏或代管外部 Agent 自身运行时安装；具体 Agent 的适配、怪癖与协议翻译全部下沉至独立零共享的外部插件。
 
 ## 导航
 
 | 文档 | 干嘛的 | 什么时候必读 |
 | --- | --- | --- |
-| [服务端说明](docs/server.md) | 环境变量优先级、Bearer 鉴权与密钥画像、`agents.toml` 三级覆盖与 HTTP/SSE 接口边界 | 部署、配置或接入调度服务端 API 时 |
-| [客户端 CLI (`eucli-as`)](docs/cli.md) | 纯显式连接配置优先级、JSON/NDJSON 输出约定与命令入口 | 使用脚本或 AI 通过 `eucli-as` 调度会话时 |
-| [构建与测试](docs/development.md) | 服务端与客户端编译命令、本地校验及云端 CI 入口 | 本地编译、调试或验证代码改动时 |
+| [中央插件协议规范](docs/plugin-protocol.md) | 独立进程插件清单、托管策略、前置数据迁移与 NDJSON 控制通道唯一契约 | 开发、调试外部 Agent 适配插件或核对中央协议消息时 |
+| [插件商店与激活流水线](docs/plugin-store.md) | 离线 ZIP 导入、静态 JSON 索引直读校验、原子切换与崩溃回滚规则 | 接入插件商店索引、排查安装/更新回滚或导入校验时 |
+| [服务端说明](docs/server.md) | 配置优先级、Bearer 鉴权与密钥画像、HTTP/SSE 接口全景与能力门控边界 | 部署、配置或通过 REST/SSE 接入调度服务端时 |
+| [客户端 CLI (`eucli-as`)](docs/cli.md) | 纯显式连接配置、JSON/NDJSON 输出约定与插件/会话/交互命令分组 | 使用脚本或 AI 通过 `eucli-as` 管理插件与调度会话时 |
+| [数据存储与版本化迁移](docs/data-migration.md) | SQLite WAL 架构版本检查、旧版自动备份迁移（`v1 → v2`）与插件数据自治边界 | 升级既有数据目录或演进本体持久化结构时 |
+| [构建与测试](docs/development.md) | 双二进制编译、静态检查、全量测试与三平台云端 CI 入口 | 本地编译、调试或验证代码改动时 |
 | [启动配置 (`launch/`)](launch/README.md) | 同机多实例隔离标识、数据目录与监听端口配置 | 本机多分支或同时运行多份服务端实例时 |
 | [开发工具 (`.dev-tools/`)](.dev-tools/README.md) | 仓内分支适配器配置说明 | 调整开分支自动生成规则时 |

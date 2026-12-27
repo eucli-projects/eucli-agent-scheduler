@@ -1,7 +1,5 @@
-pub mod acp_driver;
-pub mod acp_map;
-pub mod agents;
 pub mod api;
+pub mod attachments;
 pub mod auth;
 pub mod cli;
 pub mod config;
@@ -9,6 +7,7 @@ pub mod driver;
 pub mod event;
 pub mod launch_config;
 pub mod manager;
+pub mod plugin;
 pub mod session;
 pub mod store;
 
@@ -17,19 +16,26 @@ pub use config::{ServerConfig, load_config_from_env, validate_instance_suffix};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::acp_driver::AcpDriver;
-    use crate::agents::AgentRegistry;
-    use crate::auth::AuthConfig;
-    use crate::manager::SessionManager;
-    use crate::store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use serde_json::Value;
-    use std::sync::Arc;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    use super::*;
+    use crate::attachments::AttachmentStore;
+    use crate::auth::AuthConfig;
+    use crate::manager::SessionManager;
+    use crate::plugin::HostLifecycleHooks;
+    use crate::plugin::driver::PluginAgentDriver;
+    use crate::plugin::host::PluginHost;
+    use crate::plugin::lifecycle::PluginLifecycleManager;
+    use crate::plugin::store_index::StoreIndexClient;
+    use crate::store::Store;
 
     #[tokio::test]
     async fn health_endpoint_returns_ok_json() {
@@ -48,11 +54,41 @@ mod tests {
             Some("test-token"),
         )
         .unwrap();
-        let registry = AgentRegistry::builtin().unwrap();
+        let host_version = env!("CARGO_PKG_VERSION").to_string();
+        let plugin_host = PluginHost::new(
+            config.data_dir.clone(),
+            host_version.clone(),
+            Duration::from_secs(config.plugin_heartbeat_interval_secs),
+            Duration::from_secs(config.plugin_heartbeat_timeout_secs),
+        )
+        .unwrap();
+        let attachments = AttachmentStore::from_data_dir_with_limit(
+            &config.data_dir,
+            config.max_attachment_bytes,
+        );
         let store = Store::open_in_memory().unwrap();
-        let manager =
-            SessionManager::new(config.clone(), registry, store, Arc::new(AcpDriver)).unwrap();
-        let state = Arc::new(AppState::new(config, auth, manager));
+        let driver = Arc::new(PluginAgentDriver::new(plugin_host.clone()));
+        let manager = SessionManager::new(
+            config.clone(),
+            plugin_host.clone(),
+            attachments,
+            store,
+            driver,
+        )
+        .unwrap();
+        let store_client = StoreIndexClient::new(
+            config.plugin_store_index_url.clone(),
+            config.plugin_store_allowed_hosts.clone(),
+        );
+        let hooks = Arc::new(HostLifecycleHooks::new(plugin_host.clone(), None));
+        let lifecycle = Arc::new(PluginLifecycleManager::new(
+            config.data_dir.clone(),
+            host_version,
+            store_client,
+            hooks,
+        ));
+
+        let state = Arc::new(AppState::new(config, auth, manager, plugin_host, lifecycle));
         let app = build_router(state);
         let resp = app
             .oneshot(
