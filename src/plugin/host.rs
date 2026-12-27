@@ -14,8 +14,9 @@ use uuid::Uuid;
 use crate::event::{OptionCategory, OptionChoice, OptionDescriptor, OptionType, now_rfc3339};
 use crate::plugin::manifest::{
     HostingSpec, ManifestError, PluginCapabilities, PluginCurrentRecord, PluginManifest,
-    PluginStateRecord, RestartPolicy, StartPolicy, load_and_merge_config, resolve_current_binary,
-    validate_config_against_schema, validate_manifest, validate_plugin_id,
+    PluginStateRecord, RestartPolicy, StartPolicy, UpstreamCompatibilitySpec,
+    load_and_merge_config, resolve_current_binary, validate_config_against_schema,
+    validate_manifest, validate_plugin_id,
 };
 use crate::plugin::process::{
     DEFAULT_CONTROL_RPC_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MIGRATION_TIMEOUT,
@@ -54,6 +55,8 @@ pub struct PluginSummary {
     pub pid: Option<u32>,
     pub health: PluginHealth,
     pub capabilities: PluginCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_compatibility: Option<UpstreamCompatibilitySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosting: Option<HostingSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +160,10 @@ impl PluginEntry {
             pid,
             health: self.health.clone(),
             capabilities,
+            upstream_compatibility: self
+                .asset
+                .as_ref()
+                .and_then(|a| a.manifest.upstream_compatibility.clone()),
             hosting: self.asset.as_ref().map(|a| a.manifest.hosting.clone()),
             source: self.source.clone(),
             installed_at: self.installed_at.clone(),

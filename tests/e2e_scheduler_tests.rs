@@ -82,6 +82,7 @@ fn build_mock_plugin_zip(id: &str, version: &str) -> Vec<u8> {
             plan: true,
             usage: true,
         },
+        upstream_compatibility: None,
         config_schema: None,
     };
 

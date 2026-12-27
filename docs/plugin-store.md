@@ -10,8 +10,8 @@
 
 在线安装与更新遵循中心纯索引仓与各源码仓自发布分离原则：
 
-1. **O(1) 一次直读静态 JSON 索引**：配置 `EUCLI_AGENT_SCHEDULER_STORE_INDEX_URL` 后，服务端直读单份静态目录 JSON（`schemaVersion = 1`），绝不扫描远端 Release 列表 API。
-2. **SemVer 版本裁决与 UTC 时间**：版本比较严格遵循 SemVer，时间戳采用 RFC 3339 UTC；自动筛选满足 `protocolVersion == 1`、当前 `schedulerCompatibility` 及目标平台二进制（或 `any/any`）的最高兼容版本。
+1. **O(1) 一次直读静态 JSON 索引**：服务端默认内置官方静态插件目录地址（`https://raw.githubusercontent.com/eucli-projects/eucli-agent-scheduler-plugins/main/registry/index.json`），直读单份静态目录 JSON（`schemaVersion = 1`），绝不扫描远端 Release 列表 API；可通过 `EUCLI_AGENT_SCHEDULER_STORE_INDEX_URL` 覆盖为自定义索引，或设为 `none` / `off` / `disabled` 显式关闭在线商店。
+2. **SemVer 版本裁决、上游声明透传与 UTC 时间**：版本比较严格遵循 SemVer，时间戳采用 RFC 3339 UTC；自动筛选满足 `protocolVersion == 1`、当前 `schedulerCompatibility` 及目标平台二进制（或 `any/any`）的最高兼容版本，并原生透传插件声明的可选 `upstreamCompatibility` 上游适配区间元数据。
 3. **跨仓白名单与 SHA-256 强校验**：下载地址域名须命中 `EUCLI_AGENT_SCHEDULER_STORE_ALLOWED_HOSTS` 白名单（远端强制 HTTPS）；流式落盘期间严格执行字节上限与逐字节 SHA-256 核验，不符即丢弃报错。
 4. **失败如实暴露**：索引不可达或损坏时保留内存/磁盘旧快照并显式报错，绝不静默伪装“已是最新”。
 

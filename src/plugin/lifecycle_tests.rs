@@ -433,6 +433,7 @@ async fn online_store_install_update_preserves_user_state_and_uninstalls() {
                         scheduler_compatibility: ">=0.2.0, <1.0.0".into(),
                         protocol_version: 1,
                         capabilities: Default::default(),
+                        upstream_compatibility: None,
                         artifacts: vec![StoreArtifact {
                             os: "any".into(),
                             arch: "any".into(),

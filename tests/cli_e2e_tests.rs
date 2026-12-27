@@ -99,6 +99,7 @@ fn build_mock_plugin_zip(id: &str, version: &str, default_config: Value) -> Vec<
             plan: true,
             usage: true,
         },
+        upstream_compatibility: None,
         config_schema: None,
     };
 
@@ -165,6 +166,7 @@ impl MockStoreServer {
                 plan: true,
                 usage: true,
             },
+            upstream_compatibility: None,
             artifacts: vec![StoreArtifact {
                 os: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
