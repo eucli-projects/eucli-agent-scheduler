@@ -40,4 +40,4 @@
 
 精确请求/响应结构与错误码定义以 `src/api/mod.rs`、`src/api/plugins.rs` 与 `src/api/sessions.rs` 为准。
 
-<!-- edm-dep: fw-app.json @ 000000000000 -->
+<!-- edm-dep: fw-app.json @ 591b3c814221 -->
