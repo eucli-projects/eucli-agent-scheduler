@@ -39,7 +39,6 @@ impl ProcessTreeGuard {
 
         #[cfg(unix)]
         {
-            use std::os::unix::process::CommandExt;
             // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.
             unsafe {
                 cmd.pre_exec(|| {

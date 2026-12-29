@@ -88,14 +88,15 @@ fn build_mock_plugin_zip(id: &str) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default();
+        let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+        let exec_opts = SimpleFileOptions::default().unix_permissions(0o755);
 
-        zip.start_file("manifest.json", opts).unwrap();
+        zip.start_file("manifest.json", file_opts).unwrap();
         zip.write_all(&serde_json::to_vec_pretty(&manifest).unwrap())
             .unwrap();
-        zip.start_file("config.json", opts).unwrap();
+        zip.start_file("config.json", file_opts).unwrap();
         zip.write_all(b"{}").unwrap();
-        zip.start_file(target_binary_rel(), opts).unwrap();
+        zip.start_file(target_binary_rel(), exec_opts).unwrap();
         zip.write_all(&bin_bytes).unwrap();
         zip.finish().unwrap();
     }
