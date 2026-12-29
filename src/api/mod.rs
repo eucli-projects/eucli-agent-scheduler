@@ -1,3 +1,4 @@
+mod cors;
 mod keys;
 mod plugins;
 mod sessions;
@@ -282,6 +283,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health_handler))
         .nest("/v1", v1_routes)
         .with_state(state)
+        .layer(middleware::from_fn(cors::cors_middleware))
 }
 
 #[derive(Debug, Deserialize)]

@@ -21,6 +21,7 @@
 - **标准服务画像与主密钥（`<data_dir>/service-profile.json`）**：采用 FastWindow 宿主统一契约 `{"port": 9380, "key": "<key>"}`（Unix 下权限 `0600`），可由 FastWindow 宿主直接查看与修改并在重启后生效；若检测到旧版 `api_key` 字段，启动时自动读旧写新迁移为 `key`；若文件 JSON 损坏或端口/密钥非法则直接快速失败，绝不静默覆写。主密钥拥有无限制全权。
 - **多密钥 RBAC 分权与资源隔离**：支持通过 `/v1/keys` 签发独立客户端密钥（前缀 `eas_`，仅在创建时一次性返回明文，SQLite 内只持久化 SHA-256 哈希与展示前缀）。每个子密钥可组合声明作用域（`own_sessions` 默认、`all_sessions`、`manage_plugins`、`manage_keys`）与可选插件白名单（`allowed_plugins`）；会话与工作流均记录 `owner_key_id`，非 `all_sessions` 密钥严格隔离仅访问自有资源，吊销后立即以 `401` 拒绝。
 - **无人工并发上限**：服务端已移除人为会话与工作流节点并发配额限制，多会话与就绪 DAG 节点均自由并发执行，由宿主机与上游承载能力自然决定。
+- **本地桌面与环回 CORS 边界**：最外层中间件仅对可信本地来源（`http(s)://tauri.localhost`、`tauri://localhost` 与 `localhost` / `127.0.0.1` / `[::1]` 任意端口）自动放行 `OPTIONS` 预检并附加 `Access-Control-Allow-Origin`（覆盖正常响应、SSE 流与 `4xx`/`5xx` 错误体），严格拦截外网不可信来源的跨域预检。
 
 ## HTTP / SSE 接口全景
 
