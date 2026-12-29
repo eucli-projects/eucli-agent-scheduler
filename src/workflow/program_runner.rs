@@ -11,6 +11,8 @@ use super::process_tree::ProcessTreeGuard;
 
 const MAX_CAPTURED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const PIPE_READ_CHUNK_BYTES: usize = 8192;
+const ETXTBSY_MAX_RETRIES: u32 = 8;
+const ETXTBSY_BASE_BACKOFF_MS: u64 = 10;
 
 pub type OutputChunkCallback = Arc<dyn Fn(&'static str, String) + Send + Sync>;
 
@@ -84,7 +86,7 @@ pub async fn run_program_node(
         }
     };
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_program_command(&mut cmd).await {
         Ok(child) => child,
         Err(err) => {
             return ProgramOutcome::Failed {
@@ -153,6 +155,26 @@ pub async fn run_program_node(
             stderr,
             error: format!("failed waiting for program '{}': {err}", req.command),
         },
+    }
+}
+
+async fn spawn_program_command(cmd: &mut Command) -> std::io::Result<tokio::process::Child> {
+    let mut attempt: u32 = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < ETXTBSY_MAX_RETRIES =>
+            {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    ETXTBSY_BASE_BACKOFF_MS * u64::from(attempt),
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
