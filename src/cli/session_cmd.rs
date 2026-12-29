@@ -592,11 +592,11 @@ where
 // Boundary parsers for options, env, multimodal blocks, and elicitation
 // ---------------------------------------------------------------------------
 
-fn parse_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+pub(crate) fn parse_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, CliError> {
     parse_kv_map(pairs, "--env", |v| v.to_string())
 }
 
-fn parse_option_pairs(pairs: &[String]) -> Result<BTreeMap<String, Value>, CliError> {
+pub(crate) fn parse_option_pairs(pairs: &[String]) -> Result<BTreeMap<String, Value>, CliError> {
     parse_kv_map(pairs, "--option", |v| match v {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
