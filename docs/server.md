@@ -15,20 +15,24 @@
 - **常规参数**：`EUCLI_AGENT_SCHEDULER_*` 环境变量 > 程序旁边的 `launch.local.json`（见 [launch/README.md](../launch/README.md)） > 内置默认值。完整环境变量清单（含商店索引源、下载白名单、心跳与交互超时、附件体积上限）与校验规则以 `src/config.rs` 为准。
 - **监听端口与访问密钥**：显式环境变量（`EUCLI_AGENT_SCHEDULER_PORT` / `EUCLI_AGENT_SCHEDULER_API_KEY`） > `launch.local.json`（仅端口） > `<data_dir>/service-profile.json` > 内置默认值（`9380` 与首次自动生成的 64 位随机十六进制密钥）。
 
-## 鉴权与服务画像
+## 鉴权、多密钥分权与并发边界
 
 - `GET /health` 免鉴权；所有 `/v1/*` 路由强制要求 Bearer 鉴权（支持请求头 `Authorization: Bearer <key>` 或查询参数 `?token=<key>` 适配浏览器 SSE）。
-- **标准服务画像（`<data_dir>/service-profile.json`）**：采用 FastWindow 宿主统一契约 `{"port": 9380, "key": "<key>"}`（Unix 下权限 `0600`），可由 FastWindow 宿主直接查看与修改并在重启后生效；若检测到旧版 `api_key` 字段，启动时自动读旧写新迁移为 `key`；若文件 JSON 损坏或端口/密钥非法则直接快速失败，绝不静默覆写。
+- **标准服务画像与主密钥（`<data_dir>/service-profile.json`）**：采用 FastWindow 宿主统一契约 `{"port": 9380, "key": "<key>"}`（Unix 下权限 `0600`），可由 FastWindow 宿主直接查看与修改并在重启后生效；若检测到旧版 `api_key` 字段，启动时自动读旧写新迁移为 `key`；若文件 JSON 损坏或端口/密钥非法则直接快速失败，绝不静默覆写。主密钥拥有无限制全权。
+- **多密钥 RBAC 分权与资源隔离**：支持通过 `/v1/keys` 签发独立客户端密钥（前缀 `eas_`，仅在创建时一次性返回明文，SQLite 内只持久化 SHA-256 哈希与展示前缀）。每个子密钥可组合声明作用域（`own_sessions` 默认、`all_sessions`、`manage_plugins`、`manage_keys`）与可选插件白名单（`allowed_plugins`）；会话与工作流均记录 `owner_key_id`，非 `all_sessions` 密钥严格隔离仅访问自有资源，吊销后立即以 `401` 拒绝。
+- **无人工并发上限**：服务端已移除人为会话与工作流节点并发配额限制，多会话与就绪 DAG 节点均自由并发执行，由宿主机与上游承载能力自然决定。
 
 ## HTTP / SSE 接口全景
 
 - **健康探活**：`GET /health`
-- **插件与静态商店**：
+- **多密钥管理**（需 `manage_keys` 或主密钥）：
+  - `POST /v1/keys`、`GET /v1/keys`、`GET /v1/keys/{id}`、`DELETE /v1/keys/{id}`（吊销）
+- **插件与静态商店**（写操作需 `manage_plugins` 或主密钥）：
   - `GET /v1/plugins`、`GET /v1/plugins/{id}`（支持 `?probe_options=true&cwd=...`）
   - `PUT /v1/plugins/{id}/enable`、`PUT /v1/plugins/{id}/disable`、`PUT /v1/plugins/{id}/config`
   - `POST /v1/plugins/import`（原始 ZIP 或 Base64）、`POST /v1/plugins/{id}/install`、`POST /v1/plugins/{id}/update`、`POST /v1/plugins/{id}/cancel`、`GET /v1/plugins/{id}/install-state`、`DELETE /v1/plugins/{id}`
   - `GET /v1/store/plugins`
-- **会话调度与交互**：
+- **会话调度与交互**（需 `own_sessions` 或 `all_sessions`）：
   - `POST /v1/sessions`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、`DELETE /v1/sessions/{id}`
   - `POST /v1/sessions/{id}/resume`（历史会话恢复，校验插件 `resume` 能力位）
   - `POST /v1/sessions/{id}/prompts`（支持纯文本与多模态图片/资源内容块，图片校验插件 `multimodalImage` 能力位）
@@ -37,7 +41,12 @@
   - `POST /v1/sessions/{id}/permissions/{req_id}`（危险操作权限审批）
   - `POST /v1/sessions/{id}/elicitations/{req_id}`（结构化表单提问提交/取消）
   - `GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/stream`（SSE 实时流，支持 `?after_seq=` 与 `Last-Event-ID` 断点续传）
+- **声明式 JSON 工作流调度**（需 `own_sessions` 或 `all_sessions`，详见 [声明式 JSON 工作流](workflows.md)）：
+  - `POST /v1/workflows`、`GET /v1/workflows`、`GET /v1/workflows/{id}`、`PUT /v1/workflows/{id}`、`PATCH /v1/workflows/{id}`、`DELETE /v1/workflows/{id}`
+  - `POST /v1/workflows/{id}/validate`
+  - `POST /v1/workflows/{id}/runs`、`GET /v1/workflows/{id}/runs`
+  - `GET /v1/workflow-runs/{run_id}`、`POST /v1/workflow-runs/{run_id}/cancel`、`GET /v1/workflow-runs/{run_id}/stream`（SSE 实时流，支持 `?after_seq=` 与 `Last-Event-ID` 断点续传）
 
-精确请求/响应结构与错误码定义以 `src/api/mod.rs`、`src/api/plugins.rs` 与 `src/api/sessions.rs` 为准。
+精确请求/响应结构与错误码定义以 `src/api/mod.rs`、`src/api/keys.rs`、`src/api/plugins.rs`、`src/api/sessions.rs` 与 `src/api/workflows.rs` 为准。
 
 <!-- edm-dep: fw-app.json @ 591b3c814221 -->
