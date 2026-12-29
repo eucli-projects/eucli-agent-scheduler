@@ -7,20 +7,26 @@ use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::{BoxError, Json};
+use axum::{BoxError, Extension, Json};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::AttachmentError;
+use crate::auth::CallerIdentity;
 use crate::driver::PermissionDecision;
 use crate::event::{
     ElicitationStatus, ElicitationSubmission, Event, PromptInputBlock, SessionState,
 };
 use crate::manager::{CreateSessionParams, ManagerError, ResumeSessionParams};
 use crate::session::{PromptEnqueueResult, SessionDetail, SteerResult};
-use crate::store::StoreError;
+use crate::store::{SessionRecord, StoreError};
 
-use super::{ApiError, AppState, parse_json, parse_optional_json, parse_query};
+use super::{
+    ApiError, AppState, parse_json, parse_optional_json, parse_query, require_plugin_allowed,
+    require_resource_access, require_session_scope,
+};
+
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 impl From<AttachmentError> for ApiError {
     fn from(err: AttachmentError) -> Self {
@@ -49,7 +55,6 @@ impl From<ManagerError> for ApiError {
             E::UnsupportedCapability(_) => (StatusCode::BAD_REQUEST, "unsupported_capability"),
             E::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
             E::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
-            E::CapacityReached { .. } => (StatusCode::TOO_MANY_REQUESTS, "capacity_reached"),
             E::Attachment(_) | E::Internal(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
@@ -68,12 +73,30 @@ impl From<StoreError> for ApiError {
     }
 }
 
+fn authorize_session(
+    state: &AppState,
+    caller: &CallerIdentity,
+    session_id: &str,
+) -> Result<SessionRecord, ApiError> {
+    require_session_scope(caller)?;
+    let record = state.manager.get_session_record(session_id)?;
+    require_resource_access(caller, record.owner_key_id.as_deref(), "session")?;
+    Ok(record)
+}
+
 pub(super) async fn create_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     body: Result<Json<CreateSessionParams>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionDetail>), ApiError> {
+    require_session_scope(&caller)?;
     let params = parse_json(body)?;
-    let detail = state.manager.create_session(params).await?;
+    require_plugin_allowed(&caller, &params.plugin_id)?;
+    let owner = caller.owner_key_id().map(str::to_string);
+    let detail = state
+        .manager
+        .create_session_for_owner(params, owner)
+        .await?;
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
@@ -90,30 +113,45 @@ pub(super) struct SessionsResponse {
 
 pub(super) async fn list_sessions_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     query: Result<Query<ListSessionsQuery>, QueryRejection>,
 ) -> Result<Json<SessionsResponse>, ApiError> {
+    require_session_scope(&caller)?;
     let query = parse_query(query)?;
     let state_filter = match query.state {
         Some(raw) => Some(SessionState::from_str(raw.trim()).map_err(ApiError::invalid_input)?),
         None => None,
     };
-    let sessions = state.manager.list_sessions(state_filter).await?;
+    let owner_filter = if caller.can_access_all_sessions() {
+        None
+    } else {
+        caller.owner_key_id()
+    };
+    let sessions = state
+        .manager
+        .list_sessions_for_owner(state_filter, owner_filter)
+        .await?;
     Ok(Json(SessionsResponse { sessions }))
 }
 
 pub(super) async fn get_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<SessionDetail>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let detail = state.manager.get_session(&id).await?;
     Ok(Json(detail))
 }
 
 pub(super) async fn resume_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<SessionDetail>, ApiError> {
+    let record = authorize_session(&state, &caller, &id)?;
+    require_plugin_allowed(&caller, &record.plugin_id)?;
     let params: ResumeSessionParams = parse_optional_json(body)?;
     let detail = state.manager.resume_session(&id, params).await?;
     Ok(Json(detail))
@@ -135,9 +173,11 @@ pub(super) struct SendPromptRequest {
 
 pub(super) async fn send_prompt_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Json<SendPromptRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PromptEnqueueResult>), ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let req = parse_json(body)?;
     let blocks = extract_input_blocks(req.text, req.blocks)?;
     let res = state.manager.send_prompt(&id, blocks, req.queue).await?;
@@ -154,9 +194,11 @@ pub(super) struct SteerSessionRequest {
 
 pub(super) async fn steer_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Json<SteerSessionRequest>, JsonRejection>,
 ) -> Result<Json<SteerResult>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let req = parse_json(body)?;
     let blocks = extract_input_blocks(req.text, req.blocks)?;
     let res = state.manager.steer_session(&id, blocks).await?;
@@ -189,8 +231,10 @@ pub(super) struct CancelResponse {
 
 pub(super) async fn cancel_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<CancelResponse>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     state.manager.cancel_session(&id).await?;
     Ok(Json(CancelResponse { cancelled: true }))
 }
@@ -215,9 +259,11 @@ pub(super) struct AnswerPermissionResponse {
 
 pub(super) async fn answer_permission_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path((id, req_id)): Path<(String, String)>,
     body: Result<Json<AnswerPermissionRequest>, JsonRejection>,
 ) -> Result<Json<AnswerPermissionResponse>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let req = parse_json(body)?;
     let allow = resolve_permission_allow(req.decision.as_deref(), req.allow)?;
     let decision = PermissionDecision {
@@ -261,9 +307,11 @@ pub(super) struct AnswerElicitationResponse {
 
 pub(super) async fn answer_elicitation_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path((id, req_id)): Path<(String, String)>,
     body: Result<Json<ElicitationSubmission>, JsonRejection>,
 ) -> Result<Json<AnswerElicitationResponse>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let submission = parse_json(body)?;
     let status = submission.status;
     state
@@ -294,9 +342,11 @@ pub(super) struct EventsResponse {
 
 pub(super) async fn list_events_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     query: Result<Query<ListEventsQuery>, QueryRejection>,
 ) -> Result<Json<EventsResponse>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let query = parse_query(query)?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let events = state
@@ -326,6 +376,7 @@ fn parse_optional_seq(raw: &str, field: &str) -> Result<Option<u64>, ApiError> {
 
 pub(super) async fn stream_events_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     headers: HeaderMap,
     query: Result<Query<StreamEventsQuery>, QueryRejection>,
@@ -346,6 +397,7 @@ pub(super) async fn stream_events_handler(
         None => None,
     };
 
+    authorize_session(&state, &caller, &id)?;
     let after_seq = header_seq.or(query_seq).unwrap_or(0);
     let subscription = state.manager.subscribe_events(&id, after_seq).await?;
 
@@ -360,7 +412,7 @@ pub(super) async fn stream_events_handler(
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(15))
+            .interval(SSE_KEEPALIVE_INTERVAL)
             .text("keepalive"),
     ))
 }
@@ -379,9 +431,11 @@ pub(super) struct DeleteSessionResponse {
 
 pub(super) async fn delete_session_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     query: Result<Query<DeleteSessionQuery>, QueryRejection>,
 ) -> Result<Json<DeleteSessionResponse>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
     let query = parse_query(query)?;
     state.manager.delete_session(&id, query.purge).await?;
     Ok(Json(DeleteSessionResponse {

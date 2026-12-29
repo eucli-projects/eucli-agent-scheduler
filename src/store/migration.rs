@@ -8,9 +8,9 @@ use serde_json::Value;
 
 use super::StoreError;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
-const V2_SCHEMA_SQL: &str = "
+const V3_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     plugin_id TEXT NOT NULL,
@@ -27,11 +27,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    last_activity_at TEXT NOT NULL
+    last_activity_at TEXT NOT NULL,
+    owner_key_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_owner_key_id ON sessions(owner_key_id);
 
 CREATE TABLE IF NOT EXISTS events (
     session_id TEXT NOT NULL,
@@ -54,6 +56,170 @@ CREATE TABLE IF NOT EXISTS attachments (
     filename TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    allowed_plugins_json TEXT,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    last_used_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY,
+    owner_key_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    definition_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_owner ON workflows(owner_key_id);
+CREATE INDEX IF NOT EXISTS idx_workflows_updated_at ON workflows(updated_at);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    owner_key_id TEXT,
+    status TEXT NOT NULL,
+    definition_snapshot_json TEXT NOT NULL,
+    placeholders_json TEXT NOT NULL DEFAULT '{}',
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_owner ON workflow_runs(owner_key_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
+
+CREATE TABLE IF NOT EXISTS workflow_node_runs (
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    node_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    session_id TEXT,
+    exit_code INTEGER,
+    output_text TEXT,
+    stderr_text TEXT,
+    registered_placeholder TEXT,
+    error TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, node_id),
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_run ON workflow_node_runs(run_id);
+
+CREATE TABLE IF NOT EXISTS workflow_run_events (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_run_events_run_seq ON workflow_run_events(run_id, seq);
+";
+
+const V3_NEW_TABLES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_owner_key_id ON sessions(owner_key_id);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    allowed_plugins_json TEXT,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    last_used_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY,
+    owner_key_id TEXT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    definition_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_owner ON workflows(owner_key_id);
+CREATE INDEX IF NOT EXISTS idx_workflows_updated_at ON workflows(updated_at);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    owner_key_id TEXT,
+    status TEXT NOT NULL,
+    definition_snapshot_json TEXT NOT NULL,
+    placeholders_json TEXT NOT NULL DEFAULT '{}',
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_owner ON workflow_runs(owner_key_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
+
+CREATE TABLE IF NOT EXISTS workflow_node_runs (
+    run_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    node_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    session_id TEXT,
+    exit_code INTEGER,
+    output_text TEXT,
+    stderr_text TEXT,
+    registered_placeholder TEXT,
+    error TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, node_id),
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_run ON workflow_node_runs(run_id);
+
+CREATE TABLE IF NOT EXISTS workflow_run_events (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_run_events_run_seq ON workflow_run_events(run_id, seq);
 ";
 
 pub(crate) fn initialize_and_migrate(
@@ -83,17 +249,21 @@ pub(crate) fn initialize_and_migrate(
     let has_sessions_table = table_exists(conn, "sessions")?;
     if found == 0 && !has_sessions_table {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(V2_SCHEMA_SQL)?;
+        tx.execute_batch(V3_SCHEMA_SQL)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
         return Ok(());
     }
 
+    let backup_label = if found <= 1 { "v1" } else { "v2" };
     if let Some(path) = db_path {
-        create_verified_v1_backup(conn, path)?;
+        create_verified_backup(conn, path, backup_label)?;
     }
 
-    migrate_v1_to_v2(conn)
+    if found <= 1 {
+        migrate_v1_to_v2(conn)?;
+    }
+    migrate_v2_to_v3(conn)
 }
 
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -123,10 +293,14 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Stor
     Ok(cols)
 }
 
-fn create_verified_v1_backup(conn: &Connection, db_path: &Path) -> Result<PathBuf, StoreError> {
+fn create_verified_backup(
+    conn: &Connection,
+    db_path: &Path,
+    version_label: &str,
+) -> Result<PathBuf, StoreError> {
     let ts = Utc::now().format("%Y%m%dT%H%M%S%3fZ");
     let mut backup_os = db_path.as_os_str().to_os_string();
-    backup_os.push(format!(".v1.bak.{ts}"));
+    backup_os.push(format!(".{version_label}.bak.{ts}"));
     let backup_path = PathBuf::from(backup_os);
 
     let backup_str = backup_path
@@ -289,6 +463,18 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<(), StoreError> {
         ",
     )?;
 
+    tx.pragma_update(None, "user_version", 2u32)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let cols = table_columns(&tx, "sessions")?;
+    if !cols.contains("owner_key_id") {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN owner_key_id TEXT;")?;
+    }
+    tx.execute_batch(V3_NEW_TABLES_SQL)?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -377,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_initializes_directly_at_v2_without_backup() {
+    fn fresh_database_initializes_directly_at_v3_without_backup() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("scheduler.db");
 
@@ -387,9 +573,141 @@ mod tests {
         let backups: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".v1.bak."))
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
             .collect();
         assert!(backups.is_empty());
+    }
+
+    fn seed_legacy_v2_database(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                plugin_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                state TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '{}',
+                permission_policy TEXT NOT NULL,
+                idle_ttl_secs INTEGER NOT NULL,
+                external_session_id TEXT,
+                pid INTEGER,
+                current_turn INTEGER,
+                last_seq INTEGER NOT NULL DEFAULT 0,
+                resume_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_activity_at TEXT NOT NULL
+            );
+            CREATE TABLE events (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                ts TEXT NOT NULL,
+                turn INTEGER,
+                event_type TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                raw_json TEXT,
+                PRIMARY KEY (session_id, seq),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            CREATE TABLE attachments (
+                id TEXT PRIMARY KEY,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                filename TEXT,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "
+            INSERT INTO sessions (
+                id, plugin_id, cwd, state, options_json,
+                permission_policy, idle_ttl_secs, external_session_id, pid,
+                current_turn, last_seq, resume_count, last_error,
+                created_at, updated_at, last_activity_at
+            ) VALUES (
+                's-v2', 'mock-plugin', '/repo', 'stopped', '{\"model\":\"gpt-5\"}',
+                'manual', 1800, 'ext-v2-1', NULL,
+                1, 1, 2, NULL,
+                '2026-12-01T00:00:00.000Z', '2026-12-01T00:01:00.000Z', '2026-12-01T00:01:00.000Z'
+            )
+            ",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "
+            INSERT INTO events (session_id, seq, ts, turn, event_type, body_json, raw_json)
+            VALUES (
+                's-v2', 1, '2026-12-01T00:00:01.000Z', NULL, 'session.started',
+                '{\"type\":\"session.started\",\"plugin_id\":\"mock-plugin\",\"cwd\":\"/repo\",\"external_session_id\":\"ext-v2-1\"}',
+                NULL
+            )
+            ",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "
+            INSERT INTO attachments (id, mime_type, size_bytes, filename, created_at)
+            VALUES ('att-v2', 'image/png', 128, 'snap.png', '2026-12-01T00:00:01.000Z')
+            ",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2u32).unwrap();
+    }
+
+    #[test]
+    fn migrates_v2_db_to_v3_with_verified_backup_and_preserves_data() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v2.db");
+        seed_legacy_v2_database(&db_path);
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".v2.bak."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0].metadata().unwrap().len() > 0);
+
+        // Backup preserves original v2 schema.
+        let bak_conn =
+            Connection::open_with_flags(backups[0].path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(read_user_version(&bak_conn).unwrap(), 2);
+        drop(bak_conn);
+
+        // Existing v2 session, events, and attachment survive with owner_key_id = None (master).
+        let session = store.get_session("s-v2").unwrap().unwrap();
+        assert_eq!(session.plugin_id, "mock-plugin");
+        assert_eq!(session.owner_key_id, None);
+        assert_eq!(session.resume_count, 2);
+        assert_eq!(store.list_events("s-v2", 0, 10, false).unwrap().len(), 1);
+        assert!(store.get_attachment_record("att-v2").unwrap().is_some());
+
+        // New v3 tables exist and are usable.
+        assert!(store.list_api_keys().unwrap().is_empty());
+
+        // Re-opening at v3 creates no additional backups.
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backups_after: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".v2.bak."))
+            .collect();
+        assert_eq!(backups_after.len(), 1);
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub const DEFAULT_CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const STDERR_RING_CAPACITY: usize = 64;
 const MAX_STDERR_LINE_BYTES: usize = 1024;
 const MAX_MIGRATION_STDERR_BYTES: usize = 4096;
+const ETXTBSY_MAX_RETRIES: u32 = 8;
+const ETXTBSY_BASE_BACKOFF_MS: u64 = 10;
 
 type ProcResult<T> = Result<T, PluginProcessError>;
 
@@ -173,7 +175,7 @@ pub async fn run_plugin_migration_with_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(spawn_err)?;
+    let mut child = spawn_command(&mut cmd).await.map_err(spawn_err)?;
     let out_task = tokio::spawn(drain_pipe(child.stdout.take().unwrap(), usize::MAX));
     let err_task = tokio::spawn(drain_pipe(
         child.stderr.take().unwrap(),
@@ -423,10 +425,12 @@ impl PluginProcessHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|source| SpawnFailed {
-            binary: cfg.binary.clone(),
-            source,
-        })?;
+        let child = spawn_command(&mut cmd)
+            .await
+            .map_err(|source| SpawnFailed {
+                binary: cfg.binary.clone(),
+                source,
+            })?;
         let ((write_tx, write_rx), (kill_tx, kill_rx), (exit_tx, exit_rx)) = (
             mpsc::unbounded_channel(),
             oneshot::channel(),
@@ -912,6 +916,29 @@ fn spawn_heartbeat(inner: Arc<ProcessInner>, interval: Duration, timeout: Durati
             }
         }
     });
+}
+
+/// Spawns `cmd`, retrying strictly on transient `ExecutableFileBusy` (`ETXTBSY`, errno 26)
+/// caused by the multi-threaded Linux `fork()`/`execve()` FD-inheritance race on freshly
+/// extracted plugin binaries. All other spawn errors fail fast on the first attempt.
+async fn spawn_command(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut attempt: u32 = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < ETXTBSY_MAX_RETRIES =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(
+                    ETXTBSY_BASE_BACKOFF_MS * u64::from(attempt),
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn drain_pipe<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> String {

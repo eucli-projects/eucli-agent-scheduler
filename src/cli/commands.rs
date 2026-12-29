@@ -13,9 +13,12 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use super::config::{self, ClientOverrides, ResolvedConnection};
+use super::guide::{self, GuideArgs};
 use super::http::SchedulerClient;
+use super::key_cmd::{self, KeyCommand};
 use super::plugin_cmd::{self, PluginCommand, StoreCommand};
 use super::session_cmd::{self, ElicitationCommand, PermissionCommand, SessionCommand};
+use super::workflow_cmd::{self, WorkflowCommand};
 use super::{CliError, EXIT_OK, write_json};
 
 #[derive(Debug, Parser)]
@@ -35,7 +38,7 @@ pub struct Cli {
     /// Bearer API key.
     #[arg(long, global = true, value_name = "KEY")]
     key: Option<String>,
-    /// Indent JSON output (`session watch` always emits compact NDJSON).
+    /// Indent JSON output (streaming `watch` commands always emit compact NDJSON).
     #[arg(long, global = true)]
     pretty: bool,
     #[command(subcommand)]
@@ -49,8 +52,21 @@ enum Commands {
         #[command(subcommand)]
         command: ClientCommand,
     },
+    /// Read topic-oriented system guides (`eucli-as guide [TOPIC]`).
+    Guide(GuideArgs),
     /// Check server health without requiring an API key.
     Ping,
+    /// Issue, list, inspect, and revoke scoped client API keys.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    /// Import, edit, validate, run, and watch declarative JSON workflows.
+    #[command(visible_alias = "wf")]
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommand,
+    },
     /// Manage installed plugins and activation lifecycle.
     Plugin {
         #[command(subcommand)]
@@ -195,10 +211,13 @@ fn render_parse_error(
 async fn run(command: Commands, global: &GlobalArgs, out: &mut impl Write) -> Result<u8, CliError> {
     match command {
         Commands::Client { command } => run_client(global, command, out),
+        Commands::Guide(args) => guide::run_guide(args, global.pretty, out),
         Commands::Ping => {
             write_json(out, &global.client()?.health().await?, global.pretty)?;
             Ok(EXIT_OK)
         }
+        Commands::Key { command } => key_cmd::run_key(global, command, out).await,
+        Commands::Workflow { command } => workflow_cmd::run_workflow(global, command, out).await,
         Commands::Plugin { command } => plugin_cmd::run_plugin(global, command, out).await,
         Commands::Store { command } => plugin_cmd::run_store(global, command, out).await,
         Commands::Session { command } => session_cmd::run_session(global, command, out).await,

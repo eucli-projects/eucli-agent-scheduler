@@ -26,7 +26,7 @@ use crate::plugin::store_index::StoreCatalog;
 use crate::session::{PromptEnqueueResult, SessionDetail, SteerResult};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REST_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const PLUGIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -456,9 +456,18 @@ impl SchedulerClient {
         id: &str,
         after_seq: u64,
     ) -> Result<reqwest::Response, CliError> {
+        self.open_sse_stream(self.session_url(id, "/stream")?, after_seq)
+            .await
+    }
+
+    pub(super) async fn open_sse_stream(
+        &self,
+        url: String,
+        after_seq: u64,
+    ) -> Result<reqwest::Response, CliError> {
         let mut req = self
             .http
-            .get(self.session_url(id, "/stream")?)
+            .get(url)
             .query(&[("after_seq", after_seq)])
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::AUTHORIZATION, self.auth_header()?);
@@ -468,7 +477,7 @@ impl SchedulerClient {
         ensure_success(req.send().await.map_err(transport_error)?).await
     }
 
-    async fn req_empty<T: DeserializeOwned>(
+    pub(super) async fn req_empty<T: DeserializeOwned>(
         &self,
         method: Method,
         url: String,
@@ -477,7 +486,7 @@ impl SchedulerClient {
         send_json(self.authed(method, url, timeout)?).await
     }
 
-    async fn req_json<B: Serialize, T: DeserializeOwned>(
+    pub(super) async fn req_json<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
         url: String,
@@ -497,7 +506,7 @@ impl SchedulerClient {
         Ok(format!("{}{suffix}", self.v1(&["sessions", id])))
     }
 
-    fn v1(&self, segments: &[&str]) -> String {
+    pub(super) fn v1(&self, segments: &[&str]) -> String {
         let mut url = format!("{}/v1", self.base_url);
         for seg in segments {
             url.push('/');
@@ -548,6 +557,7 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, Cl
             status: status.as_u16(),
             code: env.error.code,
             message: env.error.message,
+            errors: env.error.errors,
         },
         Err(_) => CliError::Server {
             status: status.as_u16(),
@@ -557,6 +567,7 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, Cl
             } else {
                 trimmed.to_string()
             },
+            errors: Vec::new(),
         },
     })
 }
@@ -585,7 +596,7 @@ fn normalize_base_url(raw: &str) -> Result<String, CliError> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
-fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliError> {
+pub(super) fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliError> {
     if raw.trim().is_empty() {
         return Err(CliError::InvalidArgument(format!(
             "{field} must not be empty"
@@ -630,6 +641,8 @@ struct ErrorEnvelope {
 struct ErrorDetail {
     code: String,
     message: String,
+    #[serde(default)]
+    errors: Vec<Value>,
 }
 
 #[derive(Debug, Serialize)]

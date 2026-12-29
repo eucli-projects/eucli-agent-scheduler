@@ -10,6 +10,7 @@ pub mod manager;
 pub mod plugin;
 pub mod session;
 pub mod store;
+pub mod workflow;
 
 pub use api::{ApiError, AppState, HealthResponse, build_router};
 pub use config::{ServerConfig, load_config_from_env, validate_instance_suffix};

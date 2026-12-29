@@ -16,6 +16,7 @@ use futures_util::{Stream, StreamExt, stream};
 
 use crate::cli::CliError;
 use crate::event::{Event, EventBody, SessionState};
+use crate::workflow::{WorkflowRunEvent, WorkflowRunEventBody};
 
 /// One decoded SSE frame mirroring the `id:`, `event:`, and `data:` lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +198,22 @@ pub fn parse_scheduler_event(frame: &RawSseFrame) -> Result<Event, CliError> {
         .map_err(|err| CliError::Stream(format!("invalid scheduler event payload: {err}")))
 }
 
+/// Parse a frame's `data:` payload into a [`WorkflowRunEvent`].
+pub fn parse_workflow_event(frame: &RawSseFrame) -> Result<WorkflowRunEvent, CliError> {
+    serde_json::from_str(&frame.data)
+        .map_err(|err| CliError::Stream(format!("invalid workflow event payload: {err}")))
+}
+
+/// Whether a workflow run event marks the terminal state of the entire run.
+pub fn is_workflow_run_terminal(event: &WorkflowRunEvent) -> bool {
+    matches!(
+        &event.body,
+        WorkflowRunEventBody::RunCompleted
+            | WorkflowRunEventBody::RunFailed { .. }
+            | WorkflowRunEventBody::RunCancelled { .. }
+    )
+}
+
 /// Whether the event terminates the current turn or the whole session.
 pub fn is_turn_terminal(event: &Event) -> bool {
     matches!(
@@ -260,12 +277,40 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: Display + Send + 'static,
 {
+    sse_typed_stream(byte_stream, parse_scheduler_event, |ev| ev.seq)
+}
+
+/// Adapt a byte stream into a stream of [`WorkflowRunEvent`]s with seq de-duplication.
+pub fn sse_workflow_event_stream<S, E>(
+    byte_stream: S,
+) -> impl Stream<Item = Result<WorkflowRunEvent, CliError>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Display + Send + 'static,
+{
+    sse_typed_stream(byte_stream, parse_workflow_event, |ev| ev.seq)
+}
+
+fn sse_typed_stream<S, E, T, P, F>(
+    byte_stream: S,
+    parse: P,
+    seq_of: F,
+) -> impl Stream<Item = Result<T, CliError>> + Send + 'static
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Display + Send + 'static,
+    T: Send + 'static,
+    P: Fn(&RawSseFrame) -> Result<T, CliError> + Send + 'static,
+    F: Fn(&T) -> u64 + Send + 'static,
+{
     let state = SseStreamState {
         inner: byte_stream,
         parser: SseParser::new(),
         pending: VecDeque::new(),
         last_seq: 0,
         finished: false,
+        parse,
+        seq_of,
     };
 
     stream::unfold(state, |mut state| async move {
@@ -308,22 +353,29 @@ where
     })
 }
 
-struct SseStreamState<S> {
+struct SseStreamState<S, T, P, F> {
     inner: S,
     parser: SseParser,
-    pending: VecDeque<Result<Event, CliError>>,
+    pending: VecDeque<Result<T, CliError>>,
     last_seq: u64,
     finished: bool,
+    parse: P,
+    seq_of: F,
 }
 
-impl<S> SseStreamState<S> {
+impl<S, T, P, F> SseStreamState<S, T, P, F>
+where
+    P: Fn(&RawSseFrame) -> Result<T, CliError>,
+    F: Fn(&T) -> u64,
+{
     fn enqueue_frame(&mut self, frame: RawSseFrame) {
-        match parse_scheduler_event(&frame) {
+        match (self.parse)(&frame) {
             Ok(event) => {
-                if event.seq <= self.last_seq {
+                let seq = (self.seq_of)(&event);
+                if seq <= self.last_seq {
                     return;
                 }
-                self.last_seq = event.seq;
+                self.last_seq = seq;
                 self.pending.push_back(Ok(event));
             }
             Err(err) => {
@@ -633,5 +685,53 @@ mod tests {
             classify_turn_event(&elic, 2),
             TurnEventDisposition::Continue
         );
+    }
+
+    #[tokio::test]
+    async fn sse_workflow_stream_decodes_deduplicates_and_detects_terminal_events() {
+        let started = WorkflowRunEvent {
+            v: 1,
+            seq: 1,
+            ts: "2026-12-29T00:00:00.000Z".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_id: "wf-1".to_string(),
+            body: WorkflowRunEventBody::RunStarted { total_nodes: 2 },
+        };
+        let completed = WorkflowRunEvent {
+            v: 1,
+            seq: 2,
+            ts: "2026-12-29T00:00:01.000Z".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_id: "wf-1".to_string(),
+            body: WorkflowRunEventBody::RunCompleted,
+        };
+        let failed = WorkflowRunEvent {
+            v: 1,
+            seq: 3,
+            ts: "2026-12-29T00:00:02.000Z".to_string(),
+            run_id: "run-1".to_string(),
+            workflow_id: "wf-1".to_string(),
+            body: WorkflowRunEventBody::RunFailed {
+                error: "boom".to_string(),
+            },
+        };
+        assert!(!is_workflow_run_terminal(&started));
+        assert!(is_workflow_run_terminal(&completed));
+        assert!(is_workflow_run_terminal(&failed));
+
+        let wire = format!(
+            "id: 1\nevent: workflow.run.started\ndata: {}\n\nid: 1\ndata: {}\n\nid: 2\nevent: workflow.run.completed\ndata: {}\n\n",
+            serde_json::to_string(&started).unwrap(),
+            serde_json::to_string(&started).unwrap(),
+            serde_json::to_string(&completed).unwrap(),
+        );
+        let chunks = vec![Ok::<_, std::io::Error>(Bytes::from(wire.into_bytes()))];
+        let events: Vec<WorkflowRunEvent> = sse_workflow_event_stream(stream::iter(chunks))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(events, vec![started, completed]);
     }
 }

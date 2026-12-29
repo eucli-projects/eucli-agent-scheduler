@@ -1,5 +1,7 @@
+mod keys;
 mod plugins;
 mod sessions;
+mod workflows;
 
 use std::sync::Arc;
 
@@ -14,12 +16,15 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::auth::{AuthConfig, extract_bearer_token};
+use crate::auth::{AuthConfig, CallerIdentity, extract_bearer_token, hash_api_key};
 use crate::config::ServerConfig;
 use crate::manager::SessionManager;
 use crate::plugin::host::PluginHost;
 use crate::plugin::lifecycle::PluginLifecycleManager;
+use crate::store::{ApiKeyAuthResult, Store};
+use crate::workflow::WorkflowEngine;
 
 const MAX_PLUGIN_IMPORT_BODY_BYTES: usize = 210 * 1024 * 1024;
 const MIN_PROMPT_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -28,9 +33,11 @@ const MIN_PROMPT_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub struct AppState {
     pub config: ServerConfig,
     pub auth: AuthConfig,
+    pub store: Store,
     pub manager: SessionManager,
     pub plugin_host: PluginHost,
     pub lifecycle: Arc<PluginLifecycleManager>,
+    pub workflows: WorkflowEngine,
 }
 
 impl std::fmt::Debug for AppState {
@@ -50,12 +57,16 @@ impl AppState {
         plugin_host: PluginHost,
         lifecycle: Arc<PluginLifecycleManager>,
     ) -> Self {
+        let store = manager.store().clone();
+        let workflows = WorkflowEngine::new(store.clone(), manager.clone(), plugin_host.clone());
         Self {
             config,
             auth,
+            store,
             manager,
             plugin_host,
             lifecycle,
+            workflows,
         }
     }
 }
@@ -75,6 +86,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub errors: Vec<Value>,
 }
 
 impl ApiError {
@@ -83,11 +95,30 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn with_errors(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+        errors: Vec<Value>,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            errors,
         }
     }
 
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {
@@ -104,6 +135,8 @@ struct ErrorEnvelope {
 struct ErrorDetail {
     code: &'static str,
     message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<Value>,
 }
 
 impl IntoResponse for ApiError {
@@ -114,6 +147,7 @@ impl IntoResponse for ApiError {
                 error: ErrorDetail {
                     code: self.code,
                     message: self.message,
+                    errors: self.errors,
                 },
             }),
         )
@@ -141,9 +175,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/sessions/{id}/steer",
             post(sessions::steer_session_handler),
         )
+        .route(
+            "/workflows",
+            post(workflows::create_workflow_handler).get(workflows::list_workflows_handler),
+        )
+        .route(
+            "/workflows/{id}",
+            get(workflows::get_workflow_handler)
+                .put(workflows::replace_workflow_handler)
+                .patch(workflows::patch_workflow_handler)
+                .delete(workflows::delete_workflow_handler),
+        )
         .layer(DefaultBodyLimit::max(prompt_limit));
 
     let v1_routes = Router::new()
+        .route(
+            "/keys",
+            post(keys::create_key_handler).get(keys::list_keys_handler),
+        )
+        .route(
+            "/keys/{id}",
+            get(keys::get_key_handler).delete(keys::delete_key_handler),
+        )
         .route("/plugins", get(plugins::list_plugins_handler))
         .merge(import_route)
         .route(
@@ -197,6 +250,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/sessions/{id}/stream",
             get(sessions::stream_events_handler),
         )
+        .route(
+            "/workflows/{id}/validate",
+            post(workflows::validate_workflow_handler),
+        )
+        .route(
+            "/workflows/{id}/runs",
+            post(workflows::start_workflow_run_handler).get(workflows::list_workflow_runs_handler),
+        )
+        .route(
+            "/workflow-runs/{run_id}",
+            get(workflows::get_workflow_run_handler),
+        )
+        .route(
+            "/workflow-runs/{run_id}/cancel",
+            post(workflows::cancel_workflow_run_handler),
+        )
+        .route(
+            "/workflow-runs/{run_id}/stream",
+            get(workflows::stream_workflow_run_handler),
+        )
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "not_found", "unknown endpoint")
         })
@@ -219,7 +292,7 @@ struct TokenQuery {
 
 async fn require_auth(
     State(state): State<Arc<AppState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Result<Response, ApiError> {
     let auth_header = req
@@ -232,10 +305,76 @@ async fn require_auth(
     let Some(token) = extract_bearer_token(auth_header, query_token.as_deref()) else {
         return Err(ApiError::unauthorized("missing or malformed bearer token"));
     };
-    if !state.auth.verify_token(token) {
-        return Err(ApiError::unauthorized("invalid bearer token"));
-    }
+
+    let caller = if state.auth.verify_token(token) {
+        CallerIdentity::Master
+    } else {
+        let key_hash = hash_api_key(token);
+        match state.store.authenticate_api_key(&key_hash)? {
+            ApiKeyAuthResult::Active(record) => CallerIdentity::Client(record.into()),
+            ApiKeyAuthResult::Revoked => {
+                return Err(ApiError::unauthorized("API key has been revoked"));
+            }
+            ApiKeyAuthResult::NotFound => {
+                return Err(ApiError::unauthorized("invalid bearer token"));
+            }
+        }
+    };
+
+    req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
+}
+
+pub(crate) fn require_manage_keys(caller: &CallerIdentity) -> Result<(), ApiError> {
+    if caller.can_manage_keys() {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "API key lacks required 'manage_keys' scope",
+    ))
+}
+
+pub(crate) fn require_manage_plugins(caller: &CallerIdentity) -> Result<(), ApiError> {
+    if caller.can_manage_plugins() {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "API key lacks required 'manage_plugins' scope",
+    ))
+}
+
+pub(crate) fn require_session_scope(caller: &CallerIdentity) -> Result<(), ApiError> {
+    if caller.can_create_sessions() {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "API key lacks required 'own_sessions' or 'all_sessions' scope",
+    ))
+}
+
+pub(crate) fn require_plugin_allowed(
+    caller: &CallerIdentity,
+    plugin_id: &str,
+) -> Result<(), ApiError> {
+    if caller.can_use_plugin(plugin_id) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "API key is not permitted to use plugin '{plugin_id}'"
+    )))
+}
+
+pub(crate) fn require_resource_access(
+    caller: &CallerIdentity,
+    owner_key_id: Option<&str>,
+    resource_label: &str,
+) -> Result<(), ApiError> {
+    if caller.can_access_owned(owner_key_id) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "API key is not permitted to access this {resource_label}"
+    )))
 }
 
 pub(crate) fn parse_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {

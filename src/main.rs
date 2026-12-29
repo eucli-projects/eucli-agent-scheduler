@@ -229,11 +229,13 @@ async fn serve_http(ctx: RuntimeContext) -> ExitCode {
         "{ready_line}"
     );
 
+    let workflows = ctx.state.workflows.clone();
     let app = build_router(ctx.state);
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
 
+    workflows.shutdown().await;
     ctx.manager.shutdown().await;
     ctx.plugin_host.shutdown_all().await;
 

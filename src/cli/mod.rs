@@ -7,10 +7,14 @@
 
 pub mod commands;
 pub mod config;
+pub mod guide;
 pub mod http;
+pub mod http_workflows;
+pub mod key_cmd;
 pub mod plugin_cmd;
 pub mod session_cmd;
 pub mod sse;
+pub mod workflow_cmd;
 
 /// Successful command completion.
 pub const EXIT_OK: u8 = 0;
@@ -34,6 +38,7 @@ pub enum CliError {
         status: u16,
         code: String,
         message: String,
+        errors: Vec<serde_json::Value>,
     },
     #[error("stream parse error: {0}")]
     Stream(String),
@@ -75,12 +80,24 @@ impl CliError {
                 status,
                 code,
                 message,
-            } => serde_json::json!({
-                "status": "failed",
-                "http_status": status,
-                "code": code,
-                "reason": message,
-            }),
+                errors,
+            } => {
+                let mut payload = serde_json::json!({
+                    "status": "failed",
+                    "http_status": status,
+                    "code": code,
+                    "reason": message,
+                });
+                if !errors.is_empty()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert(
+                        "errors".to_string(),
+                        serde_json::Value::Array(errors.clone()),
+                    );
+                }
+                payload
+            }
             _ => serde_json::json!({
                 "status": "failed",
                 "code": self.code(),
@@ -130,6 +147,7 @@ mod tests {
             status: 404,
             code: "session_not_found".to_string(),
             message: "no such session".to_string(),
+            errors: Vec::new(),
         };
         assert_eq!(server_err.exit_code(), EXIT_ERROR);
         assert_eq!(server_err.code(), "session_not_found");
@@ -138,6 +156,16 @@ mod tests {
         assert_eq!(json["http_status"], 404);
         assert_eq!(json["code"], "session_not_found");
         assert_eq!(json["reason"], "no such session");
+        assert!(json.get("errors").is_none());
+
+        let validation_err = CliError::Server {
+            status: 400,
+            code: "workflow_validation_failed".to_string(),
+            message: "workflow validation failed".to_string(),
+            errors: vec![serde_json::json!({ "code": "unregistered_placeholder" })],
+        };
+        let vjson = validation_err.to_error_json();
+        assert_eq!(vjson["errors"][0]["code"], "unregistered_placeholder");
 
         let wait_err = CliError::WaitFailed {
             code: "turn_failed".to_string(),

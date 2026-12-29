@@ -557,6 +557,7 @@ fn insert_session(store: &Store, id: &str, cwd: &Path, idle_ttl_secs: u64) -> Se
             options: BTreeMap::from([("model".into(), json!("mock-pro"))]),
             permission_policy: PermissionPolicy::Manual,
             idle_ttl_secs,
+            owner_key_id: None,
         })
         .unwrap()
 }
