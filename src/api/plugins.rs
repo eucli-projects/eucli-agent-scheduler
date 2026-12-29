@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auth::CallerIdentity;
 use crate::event::OptionDescriptor;
 use crate::plugin::host::{PluginHostError, PluginSummary};
 use crate::plugin::lifecycle::{InstallResult, InstallStateSnapshot, LifecycleError};
@@ -22,7 +23,10 @@ use crate::plugin::store_index::{
     StoreCatalog, StoreError as StoreIndexError, StorePluginEntry, select_best_version,
 };
 
-use super::{ApiError, AppState, parse_bytes, parse_json, parse_optional_json, parse_query};
+use super::{
+    ApiError, AppState, parse_bytes, parse_json, parse_optional_json, parse_query,
+    require_manage_plugins, require_plugin_allowed,
+};
 
 impl From<ManifestError> for ApiError {
     fn from(err: ManifestError) -> Self {
@@ -111,8 +115,12 @@ pub(super) struct PluginsListResponse {
 
 pub(super) async fn list_plugins_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
 ) -> Json<PluginsListResponse> {
-    let plugins = state.plugin_host.list_plugins();
+    let mut plugins = state.plugin_host.list_plugins();
+    if !caller.can_manage_plugins() {
+        plugins.retain(|plugin| caller.can_use_plugin(&plugin.id));
+    }
     Json(PluginsListResponse { plugins })
 }
 
@@ -132,10 +140,14 @@ pub(super) struct PluginDetailResponse {
 
 pub(super) async fn get_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     query: Result<Query<GetPluginQuery>, QueryRejection>,
 ) -> Result<Json<PluginDetailResponse>, ApiError> {
     let query = parse_query(query)?;
+    if !caller.can_manage_plugins() {
+        require_plugin_allowed(&caller, &id)?;
+    }
     let existing = state
         .plugin_host
         .get_plugin(&id)
@@ -167,16 +179,20 @@ pub(super) struct PluginResponse {
 
 pub(super) async fn enable_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<PluginResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let plugin = state.plugin_host.set_enabled(&id, true).await?;
     Ok(Json(PluginResponse { plugin }))
 }
 
 pub(super) async fn disable_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<PluginResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     if state.plugin_host.get_plugin(&id).is_none() {
         return Err(PluginHostError::NotFound(id).into());
     }
@@ -192,9 +208,11 @@ pub(super) struct UpdatePluginConfigRequest {
 
 pub(super) async fn update_config_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Json<UpdatePluginConfigRequest>, JsonRejection>,
 ) -> Result<Json<PluginResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let req = parse_json(body)?;
     let plugin = state
         .plugin_host
@@ -240,9 +258,11 @@ pub(super) struct PluginInstallResponse {
 
 pub(super) async fn import_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<PluginInstallResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let raw = parse_bytes(body, "archive_too_large")?;
     let zip_bytes = extract_import_zip_bytes(&headers, raw)?;
     let result = state.lifecycle.import_zip_bytes(&zip_bytes).await?;
@@ -323,9 +343,11 @@ fn normalize_optional_version(version: Option<String>) -> Result<Option<String>,
 
 pub(super) async fn install_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<PluginInstallResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let req: StoreVersionRequest = parse_optional_json(body)?;
     let version = normalize_optional_version(req.version)?;
     let result = state
@@ -344,9 +366,11 @@ pub(super) async fn install_plugin_handler(
 
 pub(super) async fn update_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<PluginInstallResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let req: StoreVersionRequest = parse_optional_json(body)?;
     let version = normalize_optional_version(req.version)?;
     let result = state
@@ -370,16 +394,20 @@ pub(super) struct InstallStateResponse {
 
 pub(super) async fn cancel_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<InstallStateResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let install_state = state.lifecycle.cancel_operation(&id)?;
     Ok(Json(InstallStateResponse { install_state }))
 }
 
 pub(super) async fn install_state_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> Result<Json<InstallStateResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     validate_plugin_id(&id)?;
     let install_state = state.lifecycle.install_state(&id);
     Ok(Json(InstallStateResponse { install_state }))
@@ -400,9 +428,11 @@ pub(super) struct DeletePluginResponse {
 
 pub(super) async fn delete_plugin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
     Path(id): Path<String>,
     query: Result<Query<DeletePluginQuery>, QueryRejection>,
 ) -> Result<Json<DeletePluginResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let query = parse_query(query)?;
     validate_plugin_id(&id)?;
     state.manager.drain_sessions_for_plugin(&id).await?;
@@ -436,7 +466,9 @@ pub(super) struct StorePluginsResponse {
 
 pub(super) async fn list_store_plugins_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
 ) -> Result<Json<StorePluginsResponse>, ApiError> {
+    require_manage_plugins(&caller)?;
     let catalog = state.lifecycle.store_client().fetch_catalog().await?;
     let host_version = state.plugin_host.host_version();
     let plugins = catalog

@@ -162,6 +162,7 @@ mod tests {
                 options: BTreeMap::new(),
                 permission_policy: PermissionPolicy::Manual,
                 idle_ttl_secs: 1800,
+                owner_key_id: None,
             })
             .unwrap();
     }

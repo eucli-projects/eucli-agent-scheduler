@@ -95,8 +95,6 @@ pub enum ManagerError {
     NotFound(String),
     #[error("session state conflict: {0}")]
     Conflict(String),
-    #[error("maximum concurrent sessions reached ({max})")]
-    CapacityReached { max: usize },
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -195,6 +193,10 @@ impl SessionManager {
         &self.attachments
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn active_count(&self) -> usize {
         let Ok(mut guard) = self.active.lock() else {
             return 0;
@@ -206,6 +208,14 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         params: CreateSessionParams,
+    ) -> Result<SessionDetail, ManagerError> {
+        self.create_session_for_owner(params, None).await
+    }
+
+    pub async fn create_session_for_owner(
+        &self,
+        params: CreateSessionParams,
+        owner_key_id: Option<String>,
     ) -> Result<SessionDetail, ManagerError> {
         let plugin = self.require_ready_plugin(&params.plugin_id)?;
         let abs_cwd = validate_cwd(&params.cwd)?;
@@ -224,6 +234,7 @@ impl SessionManager {
             options: options.clone(),
             permission_policy,
             idle_ttl_secs,
+            owner_key_id,
         };
         let launch_cfg = DriverLaunchConfig {
             session_id: session_id.clone(),
@@ -241,11 +252,6 @@ impl SessionManager {
         let (record, handle) = {
             let mut active = self.lock_active()?;
             active.retain(|_, entry| !entry.handle.is_finished());
-            if active.len() >= self.config.max_concurrent_sessions {
-                return Err(ManagerError::CapacityReached {
-                    max: self.config.max_concurrent_sessions,
-                });
-            }
 
             let record = self.store.insert_session(&new_record)?;
             let handle = SessionHandle::spawn(
@@ -336,11 +342,6 @@ impl SessionManager {
                 return Err(ManagerError::Conflict(format!(
                     "session '{session_id}' is already active"
                 )));
-            }
-            if active.len() >= self.config.max_concurrent_sessions {
-                return Err(ManagerError::CapacityReached {
-                    max: self.config.max_concurrent_sessions,
-                });
             }
             if has_option_updates {
                 self.store
@@ -558,7 +559,15 @@ impl SessionManager {
         &self,
         state_filter: Option<SessionState>,
     ) -> Result<Vec<SessionDetail>, ManagerError> {
-        let records = self.store.list_sessions(None)?;
+        self.list_sessions_for_owner(state_filter, None).await
+    }
+
+    pub async fn list_sessions_for_owner(
+        &self,
+        state_filter: Option<SessionState>,
+        owner_key_id: Option<&str>,
+    ) -> Result<Vec<SessionDetail>, ManagerError> {
+        let records = self.store.list_sessions_by_owner(None, owner_key_id)?;
         let active_handles: HashMap<String, SessionHandle> = {
             let mut guard = self.lock_active()?;
             guard.retain(|_, entry| !entry.handle.is_finished());
@@ -584,6 +593,15 @@ impl SessionManager {
             details.push(detail);
         }
         Ok(details)
+    }
+
+    pub fn get_session_record(
+        &self,
+        id: &str,
+    ) -> Result<crate::store::SessionRecord, ManagerError> {
+        self.store
+            .get_session(id)?
+            .ok_or_else(|| ManagerError::NotFound(id.to_string()))
     }
 
     pub async fn get_session(&self, id: &str) -> Result<SessionDetail, ManagerError> {

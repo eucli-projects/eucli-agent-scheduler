@@ -449,7 +449,6 @@ struct TestHarness {
 
 impl TestHarness {
     fn new(
-        max_concurrent_sessions: usize,
         driver_override: Option<Arc<dyn AgentDriver>>,
         store_index_url: Option<String>,
         seed_plugins: &[(&str, PluginCapabilities)],
@@ -464,7 +463,6 @@ impl TestHarness {
             data_dir: dir.path().to_path_buf(),
             instance_suffix: Some("001-http".into()),
             api_key: Some(TEST_TOKEN.into()),
-            max_concurrent_sessions,
             default_idle_ttl_secs: 300,
             default_permission_timeout_secs: 30,
             plugin_store_index_url: store_index_url,
@@ -597,7 +595,7 @@ async fn health_is_public_and_v1_requires_valid_auth() {
         chunks: 2,
         delay_ms: 5,
     }));
-    let h = TestHarness::new(4, Some(driver), None, &[("full-plugin", full_caps())]);
+    let h = TestHarness::new(Some(driver), None, &[("full-plugin", full_caps())]);
 
     let (status, body) = h.req("GET", "/health", None, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -721,7 +719,6 @@ async fn plugin_import_probe_config_enable_disable_store_and_uninstall() {
     });
 
     let h = TestHarness::new(
-        4,
         None,
         Some(format!("http://127.0.0.1:{port}/plugins.json")),
         &[],
@@ -873,7 +870,6 @@ async fn session_lifecycle_multimodal_capability_gating_resume_and_drain() {
         delay_ms: 5,
     }));
     let h = TestHarness::new(
-        1,
         Some(driver.clone()),
         None,
         &[
@@ -918,16 +914,6 @@ async fn session_lifecycle_multimodal_capability_gating_resume_and_drain() {
     assert_eq!(created["record"]["options"]["effort"], "high");
     assert_eq!(created["record"]["options"]["mode"], "code");
     let sid = created["record"]["id"].as_str().unwrap().to_string();
-
-    assert_eq!(
-        h.post(
-            "/v1/sessions",
-            Some(json!({ "plugin_id": "full-plugin", "cwd": h.workspace_dir.path() }))
-        )
-        .await
-        .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
     h.wait_state(&sid, "idle").await;
 
     // Empty prompt -> 400; multimodal inline PNG -> stored + reusable via image_attachment
@@ -1082,7 +1068,6 @@ async fn permissions_elicitations_and_cancel_endpoints() {
         request_id: "perm-1".into(),
     }));
     let h = TestHarness::new(
-        4,
         Some(perm_driver.clone()),
         None,
         &[("full-plugin", full_caps())],
@@ -1176,7 +1161,6 @@ async fn permissions_elicitations_and_cancel_endpoints() {
         request_id: "elic-1".into(),
     }));
     let he = TestHarness::new(
-        4,
         Some(elic_driver.clone()),
         None,
         &[("full-plugin", full_caps())],
@@ -1294,7 +1278,7 @@ async fn sse_stream_delivers_events_and_resumes_from_after_seq_and_last_event_id
         chunks: 2,
         delay_ms: 10,
     }));
-    let h = TestHarness::new(4, Some(driver), None, &[("full-plugin", full_caps())]);
+    let h = TestHarness::new(Some(driver), None, &[("full-plugin", full_caps())]);
 
     assert_eq!(
         h.get("/v1/sessions/any/stream?after_seq=-1").await.0,

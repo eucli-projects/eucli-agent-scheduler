@@ -33,7 +33,6 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub instance_suffix: Option<String>,
     pub api_key: Option<String>,
-    pub max_concurrent_sessions: usize,
     pub default_idle_ttl_secs: u64,
     pub default_permission_timeout_secs: u64,
     pub default_elicitation_timeout_secs: u64,
@@ -72,7 +71,6 @@ impl Default for ServerConfig {
             data_dir: default_data_dir(),
             instance_suffix: None,
             api_key: None,
-            max_concurrent_sessions: 16,
             default_idle_ttl_secs: 1800,
             default_permission_timeout_secs: 300,
             default_elicitation_timeout_secs: DEFAULT_ELICITATION_TIMEOUT_SECS,
@@ -224,8 +222,6 @@ where
     let api_key =
         non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_API_KEY"]).map(|v| v.trim().to_string());
 
-    let max_concurrent_sessions: usize =
-        parse_positive(&get_env, "EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", 16)?;
     let default_idle_ttl_secs: u64 =
         parse_positive(&get_env, "EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", 1800)?;
     let default_permission_timeout_secs: u64 = parse_positive(
@@ -265,7 +261,6 @@ where
         data_dir,
         instance_suffix,
         api_key,
-        max_concurrent_sessions,
         default_idle_ttl_secs,
         default_permission_timeout_secs,
         default_elicitation_timeout_secs,
@@ -396,7 +391,6 @@ mod tests {
                 ("EUCLI_AGENT_SCHEDULER_DATA_DIR", "/custom/data"),
                 ("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX", "direct"),
                 ("EUCLI_AGENT_SCHEDULER_API_KEY", "secret-key"),
-                ("EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", "32"),
                 ("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "600"),
                 ("EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS", "120"),
                 ("EUCLI_AGENT_SCHEDULER_ELICITATION_TIMEOUT_SECS", "180"),
@@ -421,7 +415,6 @@ mod tests {
         assert_eq!(cfg.data_dir, PathBuf::from("/custom/data"));
         assert_eq!(cfg.instance_suffix.as_deref(), Some("direct"));
         assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));
-        assert_eq!(cfg.max_concurrent_sessions, 32);
         assert_eq!(cfg.default_idle_ttl_secs, 600);
         assert_eq!(cfg.default_permission_timeout_secs, 120);
         assert_eq!(cfg.default_elicitation_timeout_secs, 180);
@@ -445,7 +438,6 @@ mod tests {
         for pair in [
             ("EUCLI_AGENT_SCHEDULER_INSTANCE_SUFFIX", "../bad"),
             ("EUCLI_AGENT_SCHEDULER_PORT", "0"),
-            ("EUCLI_AGENT_SCHEDULER_MAX_SESSIONS", "0"),
             ("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "abc"),
             ("EUCLI_AGENT_SCHEDULER_ELICITATION_TIMEOUT_SECS", "0"),
             ("EUCLI_AGENT_SCHEDULER_MAX_ATTACHMENT_BYTES", "0"),

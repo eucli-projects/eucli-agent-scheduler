@@ -1,3 +1,5 @@
+mod rbac;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -5,6 +7,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+
+pub use rbac::{
+    ApiKeyRecord, ApiScope, CallerIdentity, ClientKeyIdentity, GeneratedClientKey, NewApiKeyRecord,
+    generate_client_api_key, hash_api_key, normalize_allowed_plugins, normalize_scopes,
+};
 
 pub const SERVICE_PROFILE_FILE_NAME: &str = "service-profile.json";
 

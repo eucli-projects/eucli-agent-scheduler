@@ -14,7 +14,7 @@ const SESSION_SELECT_COLS: &str = "
     id, plugin_id, cwd, state, options_json,
     permission_policy, idle_ttl_secs, external_session_id, pid,
     current_turn, last_seq, resume_count, last_error,
-    created_at, updated_at, last_activity_at
+    created_at, updated_at, last_activity_at, owner_key_id
 ";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +46,8 @@ pub struct SessionRecord {
     pub created_at: String,
     pub updated_at: String,
     pub last_activity_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +61,8 @@ pub struct NewSessionRecord {
     pub options: BTreeMap<String, Value>,
     pub permission_policy: PermissionPolicy,
     pub idle_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_key_id: Option<String>,
 }
 
 impl Store {
@@ -73,12 +77,12 @@ impl Store {
                 id, plugin_id, cwd, state, options_json,
                 permission_policy, idle_ttl_secs, external_session_id, pid,
                 current_turn, last_seq, resume_count, last_error,
-                created_at, updated_at, last_activity_at
+                created_at, updated_at, last_activity_at, owner_key_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, NULL, NULL,
                 NULL, 0, 0, NULL,
-                ?8, ?8, ?8
+                ?8, ?8, ?8, ?9
             )
             ",
             params![
@@ -90,6 +94,7 @@ impl Store {
                 record.permission_policy.as_str(),
                 idle_ttl_i64,
                 now,
+                record.owner_key_id,
             ],
         )?;
 
@@ -110,6 +115,7 @@ impl Store {
             created_at: now.clone(),
             updated_at: now.clone(),
             last_activity_at: now,
+            owner_key_id: record.owner_key_id.clone(),
         })
     }
 
@@ -226,26 +232,57 @@ impl Store {
         &self,
         state_filter: Option<SessionState>,
     ) -> Result<Vec<SessionRecord>, StoreError> {
+        self.list_sessions_by_owner(state_filter, None)
+    }
+
+    pub fn list_sessions_by_owner(
+        &self,
+        state_filter: Option<SessionState>,
+        owner_key_id: Option<&str>,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
         let conn = self.lock_conn()?;
         let mut out = Vec::new();
 
-        if let Some(state) = state_filter {
-            let query = format!(
-                "SELECT {SESSION_SELECT_COLS} FROM sessions WHERE state = ?1 ORDER BY created_at DESC, id ASC"
-            );
-            let mut stmt = conn.prepare(&query)?;
-            let rows = stmt.query_map(params![state.as_str()], row_to_session)?;
-            for row in rows {
-                out.push(row?);
+        match (state_filter, owner_key_id) {
+            (Some(state), Some(owner)) => {
+                let query = format!(
+                    "SELECT {SESSION_SELECT_COLS} FROM sessions WHERE state = ?1 AND owner_key_id = ?2 ORDER BY created_at DESC, id ASC"
+                );
+                let mut stmt = conn.prepare(&query)?;
+                let rows = stmt.query_map(params![state.as_str(), owner], row_to_session)?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
-        } else {
-            let query = format!(
-                "SELECT {SESSION_SELECT_COLS} FROM sessions ORDER BY created_at DESC, id ASC"
-            );
-            let mut stmt = conn.prepare(&query)?;
-            let rows = stmt.query_map([], row_to_session)?;
-            for row in rows {
-                out.push(row?);
+            (Some(state), None) => {
+                let query = format!(
+                    "SELECT {SESSION_SELECT_COLS} FROM sessions WHERE state = ?1 ORDER BY created_at DESC, id ASC"
+                );
+                let mut stmt = conn.prepare(&query)?;
+                let rows = stmt.query_map(params![state.as_str()], row_to_session)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, Some(owner)) => {
+                let query = format!(
+                    "SELECT {SESSION_SELECT_COLS} FROM sessions WHERE owner_key_id = ?1 ORDER BY created_at DESC, id ASC"
+                );
+                let mut stmt = conn.prepare(&query)?;
+                let rows = stmt.query_map(params![owner], row_to_session)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
+                let query = format!(
+                    "SELECT {SESSION_SELECT_COLS} FROM sessions ORDER BY created_at DESC, id ASC"
+                );
+                let mut stmt = conn.prepare(&query)?;
+                let rows = stmt.query_map([], row_to_session)?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
         }
 
@@ -454,6 +491,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
         last_activity_at: row.get(15)?,
+        owner_key_id: row.get(16)?,
     })
 }
 
@@ -475,6 +513,7 @@ mod tests {
             ]),
             permission_policy: PermissionPolicy::Manual,
             idle_ttl_secs: 1800,
+            owner_key_id: None,
         }
     }
 

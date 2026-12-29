@@ -1,6 +1,8 @@
+mod api_keys;
 mod events;
 mod migration;
 mod sessions;
+mod workflows;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,8 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::Connection;
 use thiserror::Error;
 
+pub use api_keys::ApiKeyAuthResult;
 pub use migration::CURRENT_SCHEMA_VERSION;
 pub use sessions::{NewSessionRecord, SessionRecord};
+pub use workflows::NodeRunUpdate;
 
 #[derive(Debug, Error)]
 pub enum StoreError {

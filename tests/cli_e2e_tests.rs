@@ -435,7 +435,6 @@ impl TestServer {
             data_dir: data_dir.path().to_path_buf(),
             instance_suffix: Some("cli-e2e".to_string()),
             api_key: None,
-            max_concurrent_sessions: 4,
             default_idle_ttl_secs: 300,
             default_permission_timeout_secs: 30,
             default_elicitation_timeout_secs: 30,
