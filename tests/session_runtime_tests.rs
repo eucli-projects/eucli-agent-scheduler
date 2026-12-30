@@ -237,6 +237,10 @@ fn handle_mid_turn_cmd(
             let _ = reply.send(Err(DriverError::ElicitationNotFound(request_id)));
             MidTurnControl::Continue
         }
+        DriverCommand::UpdateSession { options, reply, .. } => {
+            let _ = reply.send(Ok((options, Vec::new())));
+            MidTurnControl::Continue
+        }
         DriverCommand::Prompt { .. } => MidTurnControl::Continue,
     }
 }
@@ -491,6 +495,9 @@ impl AgentDriver for MockAgentDriver {
                             };
                             emit_message_and_finish(&signals, turn, summary);
                         }
+                    }
+                    DriverCommand::UpdateSession { options, reply, .. } => {
+                        let _ = reply.send(Ok((options, Vec::new())));
                     }
                     DriverCommand::Cancel => {
                         state

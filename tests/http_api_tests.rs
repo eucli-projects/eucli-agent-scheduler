@@ -286,6 +286,9 @@ impl AgentDriver for FakeAgentDriver {
                                                 DriverError::ElicitationNotFound(request_id),
                                             ));
                                         }
+                                        DriverCommand::UpdateSession { options, reply, .. } => {
+                                            let _ = reply.send(Ok((options, Vec::new())));
+                                        }
                                         DriverCommand::Prompt { .. } => {}
                                     }
                                 }
@@ -413,6 +416,9 @@ impl AgentDriver for FakeAgentDriver {
                                 StopReason::Cancelled
                             },
                         );
+                    }
+                    DriverCommand::UpdateSession { options, reply, .. } => {
+                        let _ = reply.send(Ok((options, Vec::new())));
                     }
                     DriverCommand::Cancel => {
                         state

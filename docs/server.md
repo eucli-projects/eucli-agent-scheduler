@@ -29,12 +29,12 @@
 - **多密钥管理**（需 `manage_keys` 或主密钥）：
   - `POST /v1/keys`、`GET /v1/keys`、`GET /v1/keys/{id}`、`DELETE /v1/keys/{id}`（吊销）
 - **插件与静态商店**（写操作需 `manage_plugins` 或主密钥）：
-  - `GET /v1/plugins`、`GET /v1/plugins/{id}`（支持 `?probe_options=true&cwd=...`）
+  - `GET /v1/plugins`、`GET /v1/plugins/{id}`（支持 `?probe_options=true&cwd=...`；`PluginSummary` 在插件声明时同步透出 `config_schema` 与 `default_config`）
   - `PUT /v1/plugins/{id}/enable`、`PUT /v1/plugins/{id}/disable`、`PUT /v1/plugins/{id}/config`
   - `POST /v1/plugins/import`（原始 ZIP 或 Base64）、`POST /v1/plugins/{id}/install`、`POST /v1/plugins/{id}/update`、`POST /v1/plugins/{id}/cancel`、`GET /v1/plugins/{id}/install-state`、`DELETE /v1/plugins/{id}`
   - `GET /v1/store/plugins`
 - **会话调度与交互**（需 `own_sessions` 或 `all_sessions`）：
-  - `POST /v1/sessions`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、`DELETE /v1/sessions/{id}`
+  - `POST /v1/sessions`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、`PATCH /v1/sessions/{id}`（会话选项与权限策略热更新/停机持久化更新）、`DELETE /v1/sessions/{id}`
   - `POST /v1/sessions/{id}/resume`（历史会话恢复，校验插件 `resume` 能力位）
   - `POST /v1/sessions/{id}/prompts`（支持纯文本与多模态图片/资源内容块，图片校验插件 `multimodalImage` 能力位）
   - `POST /v1/sessions/{id}/steer`（运行中插话，校验插件 `steering` 能力位）

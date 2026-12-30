@@ -27,6 +27,7 @@ use crate::session::SessionDetail;
 use super::commands::GlobalArgs;
 use super::http::{
     CreateSessionRequest, ResumeSessionRequest, SchedulerClient, SendPromptRequest, SteerRequest,
+    UpdateSessionRequest,
 };
 use super::plugin_cmd::{parse_json_object, read_text_or_stdin};
 use super::sse::{self, TurnEventDisposition};
@@ -46,6 +47,8 @@ pub enum SessionCommand {
     },
     /// Show one session's record, progress snapshot, and queue depth.
     Show { id: String },
+    /// Update options and/or permission policy of a session (live hot-update when active).
+    Update(SessionUpdateArgs),
     /// Stop a session, optionally purging its stored events.
     Stop {
         id: String,
@@ -110,6 +113,15 @@ pub struct ContentInputArgs {
     pub text_file: Option<PathBuf>,
     #[arg(long = "image", value_name = "PATH")]
     pub image: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionUpdateArgs {
+    pub id: String,
+    #[arg(long = "option", value_name = "KEY=VALUE")]
+    pub option: Vec<String>,
+    #[arg(long = "permission-policy", alias = "policy", value_name = "POLICY", value_parser = str::parse::<PermissionPolicy>)]
+    pub permission_policy: Option<PermissionPolicy>,
 }
 
 #[derive(Debug, Args)]
@@ -252,6 +264,20 @@ pub(crate) async fn run_session(
         SessionCommand::Show { id } => {
             let c = global.authenticated_client()?;
             emit_ok(out, p, &c.get_session(&id).await?)
+        }
+        SessionCommand::Update(args) => {
+            let options = parse_option_pairs(&args.option)?;
+            if options.is_empty() && args.permission_policy.is_none() {
+                return Err(bad_arg(
+                    "session update requires at least one --option or --permission-policy",
+                ));
+            }
+            let req = UpdateSessionRequest {
+                options,
+                permission_policy: args.permission_policy,
+            };
+            let c = global.authenticated_client()?;
+            emit_ok(out, p, &c.update_session(&args.id, &req).await?)
         }
         SessionCommand::Stop { id, purge } => {
             let c = global.authenticated_client()?;
@@ -767,6 +793,7 @@ mod tests {
             "eucli-as session new --agent alias-id --cwd .",
             "eucli-as session list --state waiting_input",
             "eucli-as session show s1",
+            "eucli-as session update s1 --option model=mock-fast --option effort=high --permission-policy auto_approve",
             "eucli-as session stop s1 --purge",
             "eucli-as session resume s1 --option mode=plan --idle-ttl 30",
             "eucli-as session prompt s1 hi --image a.png --queue --wait --timeout 15",

@@ -219,6 +219,32 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_session_settings(
+        &self,
+        id: &str,
+        options: &BTreeMap<String, Value>,
+        permission_policy: PermissionPolicy,
+    ) -> Result<(), StoreError> {
+        let now = now_rfc3339();
+        let options_json = serde_json::to_string(options)?;
+        let conn = self.lock_conn()?;
+        let changed = conn.execute(
+            "
+            UPDATE sessions
+            SET options_json = ?1,
+                permission_policy = ?2,
+                updated_at = ?3,
+                last_activity_at = ?3
+            WHERE id = ?4
+            ",
+            params![options_json, permission_policy.as_str(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, StoreError> {
         let conn = self.lock_conn()?;
         let query = format!("SELECT {SESSION_SELECT_COLS} FROM sessions WHERE id = ?1");
@@ -556,6 +582,26 @@ mod tests {
             .unwrap();
 
         let new_opts = BTreeMap::from([("model".to_string(), json!("claude-sonnet"))]);
+        store.update_session_options("s1", &new_opts).unwrap();
+
+        let updated_opts = BTreeMap::from([
+            ("model".to_string(), json!("claude-opus")),
+            ("effort".to_string(), json!("high")),
+        ]);
+        store
+            .update_session_settings("s1", &updated_opts, PermissionPolicy::AutoApprove)
+            .unwrap();
+        let after_settings = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(after_settings.options, updated_opts);
+        assert_eq!(
+            after_settings.permission_policy,
+            PermissionPolicy::AutoApprove
+        );
+        assert!(matches!(
+            store.update_session_settings("missing", &updated_opts, PermissionPolicy::Manual),
+            Err(StoreError::NotFound(_))
+        ));
+
         store.update_session_options("s1", &new_opts).unwrap();
 
         let resumed = store.mark_session_resumed("s1", None).unwrap();

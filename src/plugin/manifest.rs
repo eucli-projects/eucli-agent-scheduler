@@ -353,11 +353,17 @@ pub fn resolve_current_binary(
     Ok(candidate)
 }
 
-pub fn load_and_merge_config(
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedPluginConfig {
+    pub default_config: BTreeMap<String, Value>,
+    pub merged_config: BTreeMap<String, Value>,
+}
+
+pub fn load_default_and_merge_config(
     default_config_path: &Path,
     user_overrides: &BTreeMap<String, Value>,
     config_schema: Option<&Value>,
-) -> Result<BTreeMap<String, Value>, ManifestError> {
+) -> Result<LoadedPluginConfig, ManifestError> {
     let raw = fs::read_to_string(default_config_path)
         .map_err(|e| ManifestError::Io(default_config_path.to_path_buf(), e))?;
     let parsed: Value = serde_json::from_str(&raw)
@@ -367,12 +373,25 @@ pub fn load_and_merge_config(
             default_config_path.to_path_buf(),
         ));
     };
-    let mut merged: BTreeMap<String, Value> = default_obj.into_iter().collect();
-    merged.extend(user_overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let default_config: BTreeMap<String, Value> = default_obj.into_iter().collect();
+    let mut merged_config = default_config.clone();
+    merged_config.extend(user_overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
     if let Some(schema) = config_schema {
-        validate_config_against_schema(&merged, schema)?;
+        validate_config_against_schema(&merged_config, schema)?;
     }
-    Ok(merged)
+    Ok(LoadedPluginConfig {
+        default_config,
+        merged_config,
+    })
+}
+
+pub fn load_and_merge_config(
+    default_config_path: &Path,
+    user_overrides: &BTreeMap<String, Value>,
+    config_schema: Option<&Value>,
+) -> Result<BTreeMap<String, Value>, ManifestError> {
+    load_default_and_merge_config(default_config_path, user_overrides, config_schema)
+        .map(|loaded| loaded.merged_config)
 }
 
 pub fn validate_config_against_schema(
@@ -751,10 +770,24 @@ mod tests {
             ("mode".into(), json!("accurate")),
             ("retries".into(), json!(5)),
         ]);
-        let merged = load_and_merge_config(&cfg, &ov, Some(&schema)).unwrap();
+        let loaded = load_default_and_merge_config(&cfg, &ov, Some(&schema)).unwrap();
         assert_eq!(
-            (&merged["mode"], &merged["retries"]),
+            (
+                &loaded.default_config["mode"],
+                &loaded.default_config["retries"]
+            ),
+            (&json!("fast"), &json!(3))
+        );
+        assert_eq!(
+            (
+                &loaded.merged_config["mode"],
+                &loaded.merged_config["retries"]
+            ),
             (&json!("accurate"), &json!(5))
+        );
+        assert_eq!(
+            load_and_merge_config(&cfg, &ov, Some(&schema)).unwrap(),
+            loaded.merged_config
         );
 
         for (k, v) in [

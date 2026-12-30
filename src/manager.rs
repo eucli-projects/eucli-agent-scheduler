@@ -13,13 +13,13 @@ use crate::driver::{
     AgentDriver, DriverContentBlock, DriverError, DriverLaunchConfig, PermissionDecision,
 };
 use crate::event::{
-    ElicitationSubmission, Event, PermissionPolicy, ProgressSnapshot, PromptInputBlock,
+    ElicitationSubmission, Event, EventBody, PermissionPolicy, ProgressSnapshot, PromptInputBlock,
     SessionState, StoredContentBlock,
 };
 use crate::plugin::host::{PluginHealth, PluginHost, PluginSummary};
 use crate::session::{
     PromptEnqueueResult, SessionDetail, SessionError, SessionHandle, SessionSubscription,
-    SteerResult, load_detail_from_store, replay_events_subscription,
+    SteerResult, format_config_value, load_detail_from_store, replay_events_subscription,
 };
 use crate::store::{NewSessionRecord, Store, StoreError};
 
@@ -79,6 +79,14 @@ pub struct ResumeSessionParams {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSessionParams {
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<PermissionPolicy>,
+}
+
 #[derive(Debug, Error)]
 pub enum ManagerError {
     #[error("unknown plugin: {0}")]
@@ -124,7 +132,8 @@ impl From<SessionError> for ManagerError {
             | SessionError::Driver(DriverError::UnsupportedCapability(msg)) => {
                 Self::UnsupportedCapability(msg)
             }
-            SessionError::InvalidInput(msg) => Self::InvalidInput(msg),
+            SessionError::InvalidInput(msg)
+            | SessionError::Driver(DriverError::InvalidInput(msg)) => Self::InvalidInput(msg),
             SessionError::InvalidState(msg)
             | SessionError::Busy(msg)
             | SessionError::Driver(DriverError::InvalidState(msg)) => Self::Conflict(msg),
@@ -520,6 +529,66 @@ impl SessionManager {
             .steer(stored_blocks, driver_blocks)
             .await
             .map_err(ManagerError::from)
+    }
+
+    pub async fn update_session(
+        &self,
+        id: &str,
+        params: UpdateSessionParams,
+    ) -> Result<SessionDetail, ManagerError> {
+        if params.options.is_empty() && params.permission_policy.is_none() {
+            return Err(ManagerError::InvalidInput(
+                "update must provide at least one option or permission_policy".to_string(),
+            ));
+        }
+        if let Some(entry) = self.get_active_entry(id)? {
+            return entry
+                .handle
+                .update_session(params.options, params.permission_policy)
+                .await
+                .map_err(ManagerError::from);
+        }
+
+        let record = self
+            .store
+            .get_session(id)?
+            .ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+        let old_options = record.options.clone();
+        let old_policy = record.permission_policy;
+
+        let mut merged_options = record.options;
+        merged_options.extend(params.options);
+        let new_policy = params.permission_policy.unwrap_or(old_policy);
+
+        self.store
+            .update_session_settings(id, &merged_options, new_policy)?;
+
+        for (option, val) in &merged_options {
+            if old_options.get(option) != Some(val) {
+                self.store.append_event(
+                    id,
+                    None,
+                    EventBody::ConfigChanged {
+                        option: option.clone(),
+                        value: format_config_value(val),
+                    },
+                    None,
+                )?;
+            }
+        }
+        if new_policy != old_policy {
+            self.store.append_event(
+                id,
+                None,
+                EventBody::ConfigChanged {
+                    option: "permission_policy".to_string(),
+                    value: new_policy.as_str().to_string(),
+                },
+                None,
+            )?;
+        }
+
+        load_detail_from_store(&self.store, id).map_err(ManagerError::from)
     }
 
     pub async fn cancel_session(&self, id: &str) -> Result<(), ManagerError> {

@@ -277,6 +277,59 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
             };
             let _ = out.send(reply);
         }
+        H::SessionUpdate {
+            request_id,
+            session_id,
+            options,
+            ..
+        } => {
+            let mut g = state.lock().unwrap();
+            if g.flag(
+                "MOCK_PLUGIN_LEGACY_NO_SESSION_UPDATE",
+                "legacyNoSessionUpdate",
+            ) {
+                let _ = out.send(P::Error {
+                    request_id: Some(request_id),
+                    session_id: Some(session_id),
+                    code: "unknown_message".into(),
+                    message: "unknown message type 'session_update'".into(),
+                });
+                return false;
+            }
+            let reply = match validate_mock_session_update(&options) {
+                Err(reason) => P::SessionUpdated {
+                    request_id,
+                    session_id,
+                    applied_options: BTreeMap::new(),
+                    options: Vec::new(),
+                    error: Some(reason),
+                },
+                Ok(()) => {
+                    let cfg = g.plugin_config.clone();
+                    match g.sessions.get_mut(&session_id) {
+                        None => P::SessionUpdated {
+                            request_id,
+                            session_id,
+                            applied_options: BTreeMap::new(),
+                            options: Vec::new(),
+                            error: Some("session not found".into()),
+                        },
+                        Some(session) => {
+                            session.applied_options.extend(options.clone());
+                            let descriptors = build_options(&cfg, &session.applied_options);
+                            P::SessionUpdated {
+                                request_id,
+                                session_id,
+                                applied_options: options,
+                                options: descriptors,
+                                error: None,
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = out.send(reply);
+        }
         H::SessionClose {
             request_id,
             session_id,
@@ -503,6 +556,19 @@ impl TurnCtx {
         {
             parts.push(format!("config={c}"));
         }
+        if text.contains("ECHO_OPTIONS") {
+            let opts = self
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&self.sid)
+                .map(|s| s.applied_options.clone())
+                .unwrap_or_default();
+            if let Ok(encoded) = serde_json::to_string(&opts) {
+                parts.push(format!("options={encoded}"));
+            }
+        }
         if text.contains("ASK_PERMISSION") {
             let kind = if text.contains("READ_ONLY") {
                 "read"
@@ -663,6 +729,40 @@ fn resolve_capabilities(cfg: &BTreeMap<String, Value>) -> PluginCapabilities {
         }
     }
     serde_json::from_value(base).unwrap_or_default()
+}
+
+fn validate_mock_session_update(options: &BTreeMap<String, Value>) -> Result<(), String> {
+    for (key, value) in options {
+        match key.as_str() {
+            "sandbox" => {
+                return Err("option 'sandbox' cannot be changed mid-session".into());
+            }
+            "model" => {
+                if !matches!(value.as_str(), Some("mock-pro" | "mock-fast")) {
+                    return Err(format!("invalid value {value} for option 'model'"));
+                }
+            }
+            "effort" => {
+                if !matches!(value.as_str(), Some("low" | "medium" | "high")) {
+                    return Err(format!("invalid value {value} for option 'effort'"));
+                }
+            }
+            "mode" => {
+                if !matches!(value.as_str(), Some("code" | "plan")) {
+                    return Err(format!("invalid value {value} for option 'mode'"));
+                }
+            }
+            "temperature" => {
+                if !value.is_string() && !value.is_number() {
+                    return Err(format!("invalid value {value} for option 'temperature'"));
+                }
+            }
+            other => {
+                return Err(format!("unsupported session option '{other}'"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_options(

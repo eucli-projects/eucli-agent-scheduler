@@ -227,7 +227,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/sessions/{id}",
-            get(sessions::get_session_handler).delete(sessions::delete_session_handler),
+            get(sessions::get_session_handler)
+                .patch(sessions::update_session_handler)
+                .delete(sessions::delete_session_handler),
         )
         .route(
             "/sessions/{id}/resume",

@@ -62,6 +62,7 @@
 | --- | --- | --- |
 | 宿主 ↔ 插件 | `session_options` / `session_options_result` | 按工作目录动态查询可用选项目录（模型、推理强度、模式与插件自定义项） |
 | 宿主 ↔ 插件 | `session_open` / `session_opened` | 新建（`mode: "new"`）或恢复历史会话（`mode: "resume"` + `externalSessionId`），透传 `options`、`env` 与权限策略 |
+| 宿主 ↔ 插件 | `session_update` / `session_updated` | 活跃会话运行期热更新 `options` 与可选 `permissionPolicy`，回传生效 `appliedOptions`、刷新后 `options` 目录或失败 `error` |
 | 宿主 ↔ 插件 | `session_close` / `session_closed` | 释放单会话句柄，不销毁插件侧持久化历史 |
 | 宿主 → 插件 | `prompt` | 提交结构化内容块（`text`、`image` Base64 与 `resource`）；回合流式推进期间不设短总超时，结束后由插件回报 `turn_completed` |
 | 宿主 ↔ 插件 | `steer` / `steer_ack` | 运行中插话（需 `capabilities.steering == true`），回报 `injected` / `queued` / `rejected` |
