@@ -87,77 +87,107 @@ type RunOptions struct {
 	ManifestPath string
 	ActionNames  []string
 	ListOnly     bool
+	Parallel     bool
+	MaxJobs      int
 	Stdout       io.Writer
 	Stderr       io.Writer
 }
 
-// Run sequentially executes ActionNames defined in eucli-run.json, failing fast on first non-zero exit.
+// Run executes ActionNames defined in eucli-run.json sequentially (default) or
+// with bounded concurrency when Parallel is enabled, failing fast on first non-zero exit.
 func Run(ctx context.Context, opts RunOptions) int {
-	stdout := opts.Stdout
+	stdout, stderr := normalizeStreams(opts.Stdout, opts.Stderr)
+	if err := validateRunOptions(opts); err != nil {
+		_, _ = fmt.Fprintf(stderr, "[run-actions] %v\n", err)
+		return ExitUsage
+	}
+
+	absRoot, manifest, err := resolveRootAndManifest(opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[run-actions] %v\n", err)
+		return ExitUsage
+	}
+	if opts.ListOnly {
+		printActionList(stdout, manifest)
+		return 0
+	}
+	if len(opts.ActionNames) == 0 {
+		_, _ = fmt.Fprintf(stderr, "[run-actions] 请指定至少一个动作名（或使用 --list 查看全部动作）\n")
+		return ExitUsage
+	}
+
+	tasks, err := planActions(manifest, parseStack(os.Getenv(StackEnvVar)), opts.ActionNames)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[run-actions] %v\n", err)
+		return ExitUsage
+	}
+
+	if opts.Parallel {
+		return runParallel(ctx, absRoot, tasks, opts.MaxJobs, stdout, stderr)
+	}
+	return runSequential(ctx, absRoot, tasks, stdout, stderr)
+}
+
+func normalizeStreams(stdout, stderr io.Writer) (io.Writer, io.Writer) {
 	if stdout == nil {
 		stdout = os.Stdout
 	}
-	stderr := opts.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
 	}
+	return stdout, stderr
+}
+
+func validateRunOptions(opts RunOptions) error {
+	if opts.MaxJobs < 0 {
+		return fmt.Errorf("--max-jobs 不能为负数: %d", opts.MaxJobs)
+	}
+	if !opts.Parallel && opts.MaxJobs > 0 {
+		return fmt.Errorf("--max-jobs 仅可与 --parallel 搭配使用")
+	}
+	return nil
+}
+
+func resolveRootAndManifest(opts RunOptions) (string, Manifest, error) {
 	root := opts.RootDir
 	if strings.TrimSpace(root) == "" {
 		root = "."
 	}
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "[run-actions] 无法解析根目录: %v\n", err)
-		return ExitUsage
+		return "", Manifest{}, fmt.Errorf("无法解析根目录: %w", err)
 	}
 	manifestPath := opts.ManifestPath
 	if strings.TrimSpace(manifestPath) == "" {
 		manifestPath = filepath.Join(absRoot, "eucli-run.json")
 	}
-
 	manifest, err := LoadManifest(manifestPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "[run-actions] %v\n", err)
-		return ExitUsage
+		return "", Manifest{}, err
 	}
+	return absRoot, manifest, nil
+}
 
-	if opts.ListOnly {
-		names := make([]string, 0, len(manifest.Actions))
-		for k := range manifest.Actions {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		for _, n := range names {
-			_, _ = fmt.Fprintf(stdout, "%s\t%s\n", n, manifest.Actions[n])
-		}
-		return 0
+func printActionList(stdout io.Writer, manifest Manifest) {
+	names := make([]string, 0, len(manifest.Actions))
+	for k := range manifest.Actions {
+		names = append(names, k)
 	}
-
-	if len(opts.ActionNames) == 0 {
-		_, _ = fmt.Fprintf(stderr, "[run-actions] 请指定至少一个动作名（或使用 --list 查看全部动作）\n")
-		return ExitUsage
+	sort.Strings(names)
+	for _, n := range names {
+		_, _ = fmt.Fprintf(stdout, "%s\t%s\n", n, manifest.Actions[n])
 	}
+}
 
-	stack := parseStack(os.Getenv(StackEnvVar))
-	for _, actionName := range opts.ActionNames {
-		cmdStr, ok := manifest.Actions[actionName]
-		if !ok {
-			_, _ = fmt.Fprintf(stderr, "[run-actions] 未知动作 %q（使用 --list 查看可用动作）\n", actionName)
-			return ExitUsage
-		}
-		nextStack, serr := pushStack(stack, actionName)
-		if serr != nil {
-			_, _ = fmt.Fprintf(stderr, "[run-actions] %v\n", serr)
-			return ExitUsage
-		}
-
-		_, _ = fmt.Fprintf(stdout, "[run-actions] START %s\n", actionName)
-		code := executeShellAction(ctx, absRoot, cmdStr, nextStack, stdout, stderr)
+func runSequential(ctx context.Context, absRoot string, tasks []plannedAction, stdout, stderr io.Writer) int {
+	for _, task := range tasks {
+		_, _ = fmt.Fprintf(stdout, "[run-actions] START %s\n", task.name)
+		code := executeShellAction(ctx, absRoot, task.cmd, task.nextStack, stdout, stderr)
 		if code != 0 {
-			_, _ = fmt.Fprintf(stderr, "[run-actions] FAIL %s (exit=%d)\n", actionName, code)
+			_, _ = fmt.Fprintf(stderr, "[run-actions] FAIL %s (exit=%d)\n", task.name, code)
 			return code
 		}
-		_, _ = fmt.Fprintf(stdout, "[run-actions] PASS %s\n", actionName)
+		_, _ = fmt.Fprintf(stdout, "[run-actions] PASS %s\n", task.name)
 	}
 	return 0
 }
