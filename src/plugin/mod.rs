@@ -3,6 +3,7 @@ pub mod host;
 pub mod lifecycle;
 pub mod manifest;
 pub mod process;
+mod process_ops;
 pub mod protocol;
 pub mod store_index;
 

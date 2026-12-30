@@ -17,7 +17,7 @@ use crate::driver::PermissionDecision;
 use crate::event::{
     ElicitationStatus, ElicitationSubmission, Event, PromptInputBlock, SessionState,
 };
-use crate::manager::{CreateSessionParams, ManagerError, ResumeSessionParams};
+use crate::manager::{CreateSessionParams, ManagerError, ResumeSessionParams, UpdateSessionParams};
 use crate::session::{PromptEnqueueResult, SessionDetail, SteerResult};
 use crate::store::{SessionRecord, StoreError};
 
@@ -141,6 +141,18 @@ pub(super) async fn get_session_handler(
 ) -> Result<Json<SessionDetail>, ApiError> {
     authorize_session(&state, &caller, &id)?;
     let detail = state.manager.get_session(&id).await?;
+    Ok(Json(detail))
+}
+
+pub(super) async fn update_session_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<CallerIdentity>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateSessionParams>, JsonRejection>,
+) -> Result<Json<SessionDetail>, ApiError> {
+    authorize_session(&state, &caller, &id)?;
+    let params = parse_json(body)?;
+    let detail = state.manager.update_session(&id, params).await?;
     Ok(Json(detail))
 }
 

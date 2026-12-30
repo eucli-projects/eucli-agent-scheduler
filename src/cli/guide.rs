@@ -167,6 +167,7 @@ The scheduler stays agent-agnostic by running external standalone plugin binarie
 
 ## Common Commands
   eucli-as session new --plugin <PLUGIN_ID> --cwd . --permission-policy auto_approve_reads
+  eucli-as session update <SID> --option model=gpt-5 --permission-policy auto_approve
   eucli-as session prompt <SID> 'Inspect this repo' --wait --timeout 300
   eucli-as session steer <SID> 'Focus on src/api'
   eucli-as session watch <SID> --until-idle --stop-on-wait

@@ -1,6 +1,4 @@
-use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -9,15 +7,17 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::driver::{
-    DriverCommand, DriverContentBlock, DriverError, DriverSignal, PermissionDecision,
-};
+use crate::driver::{DriverCommand, DriverError, DriverSignal, PermissionDecision};
 use crate::event::{
     ElicitationSubmission, Event, EventBody, OptionDescriptor, PendingElicitationInfo,
-    PendingPermissionInfo, ProgressSnapshot, SessionState, SteerOutcome, StoredContentBlock,
+    PendingPermissionInfo, PermissionPolicy, ProgressSnapshot, SessionState,
 };
 use crate::store::{SessionRecord, Store};
 
+use super::actor_types::{
+    CompletedSteer, CompletedUpdate, ContentBlocks, PendingSteerFuture, PendingUpdateFuture,
+    PreparedSteer, PreparedUpdate, QueuedPrompt, format_config_value,
+};
 use super::subscription::hydrate_resumed_state;
 use super::{PromptEnqueueResult, SessionDetail, SessionError, SteerResult, summarize_blocks_text};
 
@@ -26,42 +26,6 @@ const IDLE_TIMER_DISARMED_DURATION: Duration = Duration::from_secs(365 * 24 * 36
 
 type DriverRpcReply<T> =
     oneshot::Sender<Result<oneshot::Receiver<Result<T, DriverError>>, SessionError>>;
-type SteerDriverOutcome = (SteerOutcome, Option<String>);
-type PendingSteerFuture = Pin<Box<dyn Future<Output = CompletedSteer> + Send>>;
-
-#[derive(Debug)]
-pub(super) struct ContentBlocks {
-    pub stored: Vec<StoredContentBlock>,
-    pub driver: Vec<DriverContentBlock>,
-}
-
-impl ContentBlocks {
-    fn is_empty(&self) -> bool {
-        self.stored.is_empty() || self.driver.is_empty()
-    }
-}
-
-#[derive(Debug)]
-struct QueuedPrompt {
-    turn: u64,
-    text: String,
-    blocks: ContentBlocks,
-}
-
-struct PreparedSteer {
-    turn: u64,
-    text: String,
-    stored: Vec<StoredContentBlock>,
-    rx: oneshot::Receiver<Result<SteerDriverOutcome, DriverError>>,
-}
-
-struct CompletedSteer {
-    turn: u64,
-    text: String,
-    stored: Vec<StoredContentBlock>,
-    result: Result<SteerDriverOutcome, DriverError>,
-    reply: oneshot::Sender<Result<SteerResult, SessionError>>,
-}
 
 enum ActorLifecycle {
     Starting {
@@ -86,6 +50,11 @@ pub(super) enum ActorCommand {
         ContentBlocks,
         oneshot::Sender<Result<SteerResult, SessionError>>,
     ),
+    UpdateSession {
+        options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+        reply: oneshot::Sender<Result<SessionDetail, SessionError>>,
+    },
     Cancel(oneshot::Sender<Result<(), SessionError>>),
     AnswerPermission(String, PermissionDecision, DriverRpcReply<()>),
     AnswerElicitation(String, ElicitationSubmission, DriverRpcReply<()>),
@@ -229,6 +198,7 @@ impl SessionActor {
         tokio::pin!(idle_sleep);
         let mut idle_armed = false;
         let mut pending_steers: FuturesUnordered<PendingSteerFuture> = FuturesUnordered::new();
+        let mut pending_updates: FuturesUnordered<PendingUpdateFuture> = FuturesUnordered::new();
 
         loop {
             let should_arm = self.is_idle_for_ttl();
@@ -243,7 +213,7 @@ impl SessionActor {
 
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
-                    Some(cmd) => self.on_command(cmd, &mut pending_steers),
+                    Some(cmd) => self.on_command(cmd, &mut pending_steers, &mut pending_updates),
                     None => self.begin_stop("all handles dropped".to_string(), None),
                 },
                 sig = driver_sig_rx.recv() => match sig {
@@ -257,6 +227,9 @@ impl SessionActor {
                 },
                 Some(completed) = pending_steers.next(), if !pending_steers.is_empty() => {
                     self.finish_steer(completed);
+                }
+                Some(completed) = pending_updates.next(), if !pending_updates.is_empty() => {
+                    self.finish_update(completed);
                 }
                 result = &mut driver_task => {
                     while let Ok(sig) = driver_sig_rx.try_recv() {
@@ -290,7 +263,11 @@ impl SessionActor {
         while let Some(Some(completed)) = pending_steers.next().now_or_never() {
             self.finish_steer(completed);
         }
+        while let Some(Some(completed)) = pending_updates.next().now_or_never() {
+            self.finish_update(completed);
+        }
         drop(pending_steers);
+        drop(pending_updates);
         self.drain_remaining_commands(&mut cmd_rx);
     }
 
@@ -317,6 +294,7 @@ impl SessionActor {
                 ActorCommand::GetDetail(reply) => drop(reply.send(self.detail())),
                 ActorCommand::Prompt(_, _, reply) => drop(reply.send(Err(ended()))),
                 ActorCommand::Steer(_, reply) => drop(reply.send(Err(ended()))),
+                ActorCommand::UpdateSession { reply, .. } => drop(reply.send(Err(ended()))),
                 ActorCommand::Cancel(reply) => drop(reply.send(Err(ended()))),
                 ActorCommand::AnswerPermission(_, _, reply)
                 | ActorCommand::AnswerElicitation(_, _, reply) => drop(reply.send(Err(ended()))),
@@ -338,6 +316,7 @@ impl SessionActor {
         &mut self,
         cmd: ActorCommand,
         pending_steers: &mut FuturesUnordered<PendingSteerFuture>,
+        pending_updates: &mut FuturesUnordered<PendingUpdateFuture>,
     ) {
         match cmd {
             ActorCommand::GetDetail(reply) => drop(reply.send(self.detail())),
@@ -350,6 +329,21 @@ impl SessionActor {
                         turn: p.turn,
                         text: p.text,
                         stored: p.stored,
+                        result: p.rx.await.unwrap_or(Err(DriverError::Closed)),
+                        reply,
+                    }
+                })),
+                Err(err) => drop(reply.send(Err(err))),
+            },
+            ActorCommand::UpdateSession {
+                options,
+                permission_policy,
+                reply,
+            } => match self.prepare_update(options, permission_policy) {
+                Ok(p) => pending_updates.push(Box::pin(async move {
+                    CompletedUpdate {
+                        requested_options: p.requested_options,
+                        permission_policy: p.permission_policy,
                         result: p.rx.await.unwrap_or(Err(DriverError::Closed)),
                         reply,
                     }
@@ -486,6 +480,106 @@ impl SessionActor {
             Err(err) => Err(SessionError::Driver(err)),
         };
         let _ = completed.reply.send(outcome);
+    }
+
+    fn prepare_update(
+        &self,
+        options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+    ) -> Result<PreparedUpdate, SessionError> {
+        self.ensure_accepting_commands()?;
+        if options.is_empty() && permission_policy.is_none() {
+            return Err(SessionError::InvalidInput(
+                "update must provide at least one option or permission_policy".to_string(),
+            ));
+        }
+        let requested_options = options.clone();
+        let rx = self.send_driver_rpc(|reply| DriverCommand::UpdateSession {
+            options,
+            permission_policy,
+            reply,
+        })?;
+        Ok(PreparedUpdate {
+            requested_options,
+            permission_policy,
+            rx,
+        })
+    }
+
+    fn finish_update(&mut self, completed: CompletedUpdate) {
+        let outcome = match completed.result {
+            Ok((applied_options, descriptors)) => self.apply_session_update(
+                completed.requested_options,
+                completed.permission_policy,
+                applied_options,
+                descriptors,
+            ),
+            Err(DriverError::UnsupportedCapability(msg)) => {
+                Err(SessionError::UnsupportedCapability(msg))
+            }
+            Err(DriverError::InvalidInput(msg)) => Err(SessionError::InvalidInput(msg)),
+            Err(DriverError::InvalidState(msg)) => Err(SessionError::InvalidState(msg)),
+            Err(err) => Err(SessionError::Driver(err)),
+        };
+        let _ = completed.reply.send(outcome);
+    }
+
+    fn apply_session_update(
+        &mut self,
+        requested_options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+        applied_options: BTreeMap<String, Value>,
+        descriptors: Vec<OptionDescriptor>,
+    ) -> Result<SessionDetail, SessionError> {
+        if self.is_terminated() {
+            return Err(SessionError::InvalidState(format!(
+                "session '{}' has ended",
+                self.record.id
+            )));
+        }
+        let old_options = self.record.options.clone();
+        let old_policy = self.record.permission_policy;
+
+        let mut merged_options = old_options.clone();
+        merged_options.extend(requested_options);
+        merged_options.extend(applied_options);
+        let new_policy = permission_policy.unwrap_or(old_policy);
+
+        self.store
+            .update_session_settings(&self.record.id, &merged_options, new_policy)?;
+        self.record.options = merged_options;
+        self.record.permission_policy = new_policy;
+
+        let changed_opts: Vec<(String, String)> = self
+            .record
+            .options
+            .iter()
+            .filter(|(k, v)| old_options.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), format_config_value(v)))
+            .collect();
+        for (option, value) in changed_opts {
+            self.emit_event_checked(None, EventBody::ConfigChanged { option, value }, None)?;
+        }
+        if new_policy != old_policy {
+            self.emit_event_checked(
+                None,
+                EventBody::ConfigChanged {
+                    option: "permission_policy".to_string(),
+                    value: new_policy.as_str().to_string(),
+                },
+                None,
+            )?;
+        }
+        if !descriptors.is_empty() && self.snapshot.options != descriptors {
+            self.emit_event_checked(
+                None,
+                EventBody::OptionsUpdated {
+                    options: descriptors,
+                },
+                None,
+            )?;
+        }
+        Ok(self.detail())
     }
 
     fn handle_cancel(&mut self) -> Result<(), SessionError> {
@@ -755,6 +849,11 @@ impl SessionActor {
     fn handle_driver_event(&mut self, turn: Option<u64>, body: EventBody, raw: Option<Value>) {
         if let EventBody::ElicitationPending { request_id, .. } = &body
             && self.is_pending_elicitation(request_id)
+        {
+            return;
+        }
+        if let EventBody::OptionsUpdated { options } = &body
+            && self.snapshot.options == *options
         {
             return;
         }

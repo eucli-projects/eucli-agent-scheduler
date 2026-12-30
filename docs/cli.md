@@ -20,6 +20,6 @@
 - **多密钥管理**：`key`（`create / list / get / revoke`）
 - **声明式工作流**：`workflow` / `wf`（`create / replace / list / get / delete / validate / edit / node set-agent|set-program|remove / run / runs / run-get / run-cancel / run-watch`，详见 [声明式 JSON 工作流](workflows.md)）
 - **插件与商店**：`plugin`（`list / show / enable / disable / config / import / install / update / cancel / install-state / remove`）· `store`（`list`）
-- **会话与交互**：`session`（`new / list / show / resume / prompt / steer / cancel / stop / events / watch`）· `permission`（`approve / deny`）· `elicitation`（`submit / cancel`）
+- **会话与交互**：`session`（`new / list / show / update / resume / prompt / steer / cancel / stop / events / watch`）· `permission`（`approve / deny`）· `elicitation`（`submit / cancel`）
 
 完整子命令参数与选项以 `eucli-as --help` 及各子命令 `--help` 为准，专题概念与实操范例执行 `eucli-as guide [TOPIC]`。

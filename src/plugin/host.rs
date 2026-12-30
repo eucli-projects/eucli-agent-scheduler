@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::event::{OptionCategory, OptionChoice, OptionDescriptor, OptionType, now_rfc3339};
 use crate::plugin::manifest::{
-    HostingSpec, ManifestError, PluginCapabilities, PluginCurrentRecord, PluginManifest,
-    PluginStateRecord, RestartPolicy, StartPolicy, UpstreamCompatibilitySpec,
-    load_and_merge_config, resolve_current_binary, validate_config_against_schema,
+    HostingSpec, LoadedPluginConfig, ManifestError, PluginCapabilities, PluginCurrentRecord,
+    PluginManifest, PluginStateRecord, RestartPolicy, StartPolicy, UpstreamCompatibilitySpec,
+    load_default_and_merge_config, resolve_current_binary, validate_config_against_schema,
     validate_manifest, validate_plugin_id,
 };
 use crate::plugin::process::{
@@ -69,6 +69,10 @@ pub struct PluginSummary {
     pub options: Vec<OptionDescriptor>,
     #[serde(default)]
     pub user_config: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_config: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Error)]
@@ -107,6 +111,7 @@ struct LoadedAsset {
     manifest: PluginManifest,
     version_dir: PathBuf,
     binary: PathBuf,
+    default_config: BTreeMap<String, Value>,
     merged_config: BTreeMap<String, Value>,
 }
 
@@ -170,6 +175,15 @@ impl PluginEntry {
             updated_at: self.updated_at.clone(),
             options: self.cached_options.clone(),
             user_config: self.user_config.clone(),
+            config_schema: self
+                .asset
+                .as_ref()
+                .and_then(|a| a.manifest.config_schema.clone()),
+            default_config: self
+                .asset
+                .as_ref()
+                .map(|a| a.default_config.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -447,7 +461,7 @@ impl PluginHost {
                 },
             })?;
             // Validate merged config against configSchema BEFORE persisting state.json.
-            let merged = merge_config(
+            let loaded_cfg = load_and_merge_version_config(
                 &asset.version_dir,
                 &user_config,
                 asset.manifest.config_schema.as_ref(),
@@ -457,7 +471,11 @@ impl PluginHost {
                 source,
             })?;
             self.persist_state(id, entry.enabled, &user_config)?;
-            (entry.user_config, asset.merged_config) = (user_config, merged);
+            (entry.user_config, asset.default_config, asset.merged_config) = (
+                user_config,
+                loaded_cfg.default_config,
+                loaded_cfg.merged_config,
+            );
             let timeout = Duration::from_millis(asset.manifest.hosting.stop_timeout_ms);
             let running = asset.manifest.hosting.resident
                 && entry
@@ -807,7 +825,7 @@ fn populate_entry(
 
     let binary = resolve_current_binary(&manifest, &version_dir)
         .map_err(|e| format!("plugin binary resolution failed: {e}"))?;
-    let merged_config = merge_config(
+    let loaded_cfg = load_and_merge_version_config(
         &version_dir,
         &entry.user_config,
         manifest.config_schema.as_ref(),
@@ -822,24 +840,28 @@ fn populate_entry(
         manifest,
         version_dir,
         binary,
-        merged_config,
+        default_config: loaded_cfg.default_config,
+        merged_config: loaded_cfg.merged_config,
     });
     Ok(())
 }
 
-fn merge_config(
+fn load_and_merge_version_config(
     version_dir: &Path,
     overrides: &BTreeMap<String, Value>,
     schema: Option<&Value>,
-) -> Result<BTreeMap<String, Value>, ManifestError> {
+) -> Result<LoadedPluginConfig, ManifestError> {
     let default_cfg = version_dir.join("config.json");
     if default_cfg.exists() {
-        return load_and_merge_config(&default_cfg, overrides, schema);
+        return load_default_and_merge_config(&default_cfg, overrides, schema);
     }
     if let Some(s) = schema {
         validate_config_against_schema(overrides, s)?;
     }
-    Ok(overrides.clone())
+    Ok(LoadedPluginConfig {
+        default_config: BTreeMap::new(),
+        merged_config: overrides.clone(),
+    })
 }
 
 fn write_state_atomic(dir: &Path, record: &PluginStateRecord) -> HostResult<()> {

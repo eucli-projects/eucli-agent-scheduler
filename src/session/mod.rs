@@ -1,20 +1,27 @@
 mod actor;
+mod actor_types;
 mod subscription;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::driver::{
     AgentDriver, DriverContentBlock, DriverError, DriverLaunchConfig, PermissionDecision,
 };
-use crate::event::{ElicitationSubmission, ProgressSnapshot, SteerOutcome, StoredContentBlock};
+use crate::event::{
+    ElicitationSubmission, PermissionPolicy, ProgressSnapshot, SteerOutcome, StoredContentBlock,
+};
 use crate::store::{SessionRecord, Store, StoreError};
 
+use actor::ActorCommand;
 pub use actor::SessionActor;
-use actor::{ActorCommand, ContentBlocks};
+use actor_types::ContentBlocks;
+pub(crate) use actor_types::format_config_value;
 pub use subscription::{SessionSubscription, load_detail_from_store, replay_events_subscription};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 256;
@@ -220,6 +227,19 @@ impl SessionHandle {
         };
         self.call_actor(|reply| ActorCommand::Steer(blocks, reply))
             .await
+    }
+
+    pub async fn update_session(
+        &self,
+        options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+    ) -> Result<SessionDetail, SessionError> {
+        self.call_actor(|reply| ActorCommand::UpdateSession {
+            options,
+            permission_policy,
+            reply,
+        })
+        .await
     }
 
     pub async fn cancel(&self) -> Result<(), SessionError> {

@@ -295,6 +295,14 @@ pub enum HostMessage {
         #[serde(default)]
         plugin_config: BTreeMap<String, Value>,
     },
+    SessionUpdate {
+        request_id: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        options: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_policy: Option<String>,
+    },
     SessionClose {
         request_id: String,
         session_id: String,
@@ -387,6 +395,16 @@ pub enum PluginMessage {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external_session_id: Option<String>,
+        #[serde(default)]
+        applied_options: BTreeMap<String, Value>,
+        #[serde(default)]
+        options: Vec<WireOptionDescriptor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    SessionUpdated {
+        request_id: String,
+        session_id: String,
         #[serde(default)]
         applied_options: BTreeMap<String, Value>,
         #[serde(default)]
@@ -544,6 +562,8 @@ mod tests {
             json!({"protocolVersion":1,"type":"stop","requestId":"r2"}),
             json!({"protocolVersion":1,"type":"session_options","requestId":"r3","cwd":"/repo","pluginConfig":{"p":"dev"}}),
             json!({"protocolVersion":1,"type":"session_open","requestId":"r4","sessionId":"s1","mode":"resume","externalSessionId":"ext-9","cwd":"/repo","options":{"model":"gpt-5"},"env":{"RUST_LOG":"info"},"permissionPolicy":"manual","pluginConfig":{}}),
+            json!({"protocolVersion":1,"type":"session_update","requestId":"r4b","sessionId":"s1","options":{"model":"gpt-5-mini"},"permissionPolicy":"auto_approve"}),
+            json!({"protocolVersion":1,"type":"session_update","requestId":"r4c","sessionId":"s1","permissionPolicy":"auto_approve"}),
             json!({"protocolVersion":1,"type":"session_close","requestId":"r5","sessionId":"s1","reason":"caller"}),
             json!({"protocolVersion":1,"type":"prompt","requestId":"r6","sessionId":"s1","turn":1,"blocks":[{"type":"text","text":"hello\nworld"},{"type":"image","mimeType":"image/png","dataBase64":"iVBORw0KGgo=","filename":"a.png"},{"type":"resource","uri":"file:///a.rs","mimeType":"text/plain","text":"fn main() {}"}]}),
             json!({"protocolVersion":1,"type":"steer","requestId":"r7","sessionId":"s1","turn":1,"blocks":[{"type":"text","text":"focus"}]}),
@@ -582,6 +602,8 @@ mod tests {
             json!({"protocolVersion":1,"type":"stopped","requestId":"r2"}),
             json!({"protocolVersion":1,"type":"session_options_result","requestId":"r3","options":[opt]}),
             json!({"protocolVersion":1,"type":"session_opened","requestId":"r4","sessionId":"s1","externalSessionId":"ext-9","appliedOptions":{"model":"gpt-5"},"options":[opt]}),
+            json!({"protocolVersion":1,"type":"session_updated","requestId":"r4b","sessionId":"s1","appliedOptions":{"model":"gpt-5-mini"},"options":[opt]}),
+            json!({"protocolVersion":1,"type":"session_updated","requestId":"r4c","sessionId":"s1","appliedOptions":{},"options":[],"error":"unsupported option"}),
             json!({"protocolVersion":1,"type":"session_closed","requestId":"r5","sessionId":"s1"}),
             json!({"protocolVersion":1,"type":"turn_completed","requestId":"r6","sessionId":"s1","turn":1,"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20}}),
             json!({"protocolVersion":1,"type":"steer_ack","requestId":"r7","sessionId":"s1","turn":1,"outcome":"injected"}),

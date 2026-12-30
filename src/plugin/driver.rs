@@ -5,28 +5,42 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::driver::{
-    AgentDriver, DriverCommand, DriverContentBlock, DriverError, DriverLaunchConfig, DriverSignal,
-    PermissionDecision,
+    AgentDriver, DriverCommand, DriverContentBlock, DriverError, DriverLaunchConfig,
+    DriverSessionUpdateOutcome, DriverSignal, PermissionDecision,
 };
 use crate::event::{
     ElicitationField, ElicitationFieldKind, ElicitationFieldOption, ElicitationStatus, EventBody,
-    PendingElicitationInfo, PendingPermissionInfo, PermissionOption, PermissionPolicy, PlanEntry,
-    SteerOutcome, StopReason, Usage, now_rfc3339,
+    OptionDescriptor, PendingElicitationInfo, PendingPermissionInfo, PermissionOption,
+    PermissionPolicy, PlanEntry, SteerOutcome, StopReason, Usage, now_rfc3339,
 };
 use crate::plugin::host::{PluginHost, wire_option_to_domain};
 use crate::plugin::manifest::PluginCapabilities;
-use crate::plugin::process::{PluginProcessHandle, SessionOpenParams};
+use crate::plugin::process::{
+    PluginProcessError, PluginProcessHandle, SessionOpenParams, SessionUpdateParams,
+    SessionUpdatedOutcome,
+};
 use crate::plugin::protocol::{
     PluginMessage, SessionOpenMode, WireContentBlock, WireElicitationField, WireEventBody,
     WirePermissionOption, WireUsage,
 };
 
 type DriverResult<T> = Result<T, DriverError>;
+type UpdateReply = oneshot::Sender<Result<DriverSessionUpdateOutcome, DriverError>>;
+type PendingUpdateFuture = Pin<Box<dyn Future<Output = CompletedSessionUpdate> + Send>>;
+
+struct CompletedSessionUpdate {
+    requested_options_empty: bool,
+    requested_policy: Option<PermissionPolicy>,
+    prev_policy: Option<PermissionPolicy>,
+    result: Result<SessionUpdatedOutcome, PluginProcessError>,
+    reply: UpdateReply,
+}
 
 #[derive(Clone)]
 pub struct PluginAgentDriver {
@@ -149,6 +163,7 @@ async fn run_plugin_session(
             pending_perms: HashMap::new(),
             pending_elics: HashMap::new(),
         };
+        let mut pending_updates: FuturesUnordered<PendingUpdateFuture> = FuturesUnordered::new();
         loop {
             let deadline = rt.next_deadline();
             tokio::select! {
@@ -160,7 +175,7 @@ async fn run_plugin_session(
                         rt.sig(DriverSignal::Exited { reason: "closed".into(), is_error: false });
                         return Ok(());
                     }
-                    Some(c) => rt.handle_command(c)?,
+                    Some(c) => rt.handle_command(c, &mut pending_updates)?,
                 },
                 msg = plugin_rx.recv() => match msg {
                     None => {
@@ -172,6 +187,9 @@ async fn run_plugin_session(
                     }
                     Some(m) => rt.handle_plugin_msg(m),
                 },
+                Some(completed) = pending_updates.next(), if !pending_updates.is_empty() => {
+                    rt.finish_session_update(completed);
+                }
                 _ = async {
                     match deadline {
                         Some(t) => tokio::time::sleep_until(t).await,
@@ -218,7 +236,11 @@ impl SessionRuntime {
         }
     }
 
-    fn handle_command(&mut self, cmd: DriverCommand) -> DriverResult<()> {
+    fn handle_command(
+        &mut self,
+        cmd: DriverCommand,
+        pending_updates: &mut FuturesUnordered<PendingUpdateFuture>,
+    ) -> DriverResult<()> {
         use DriverCommand as C;
         use DriverError as E;
         match cmd {
@@ -319,8 +341,82 @@ impl SessionRuntime {
                 let _ = reply.send(res);
                 Ok(())
             }
+            C::UpdateSession {
+                options,
+                permission_policy,
+                reply,
+            } => {
+                let requested_options_empty = options.is_empty();
+                let prev_policy = if requested_options_empty && let Some(policy) = permission_policy
+                {
+                    let prev = self.cfg.permission_policy;
+                    self.cfg.permission_policy = policy;
+                    Some(prev)
+                } else {
+                    None
+                };
+                let params = SessionUpdateParams {
+                    session_id: self.cfg.session_id.clone(),
+                    options,
+                    permission_policy: permission_policy.map(|p| p.as_str().to_string()),
+                };
+                let proc_h = Arc::clone(&self.process);
+                pending_updates.push(Box::pin(async move {
+                    let result = proc_h.update_session(params).await;
+                    CompletedSessionUpdate {
+                        requested_options_empty,
+                        requested_policy: permission_policy,
+                        prev_policy,
+                        result,
+                        reply,
+                    }
+                }));
+                Ok(())
+            }
             C::Close => Ok(()),
         }
+    }
+
+    fn finish_session_update(&mut self, completed: CompletedSessionUpdate) {
+        let outcome = match completed.result {
+            Ok(updated) => {
+                if let Some(policy) = completed.requested_policy {
+                    self.cfg.permission_policy = policy;
+                }
+                let domain_opts: Vec<OptionDescriptor> = updated
+                    .options
+                    .into_iter()
+                    .map(wire_option_to_domain)
+                    .collect();
+                if !domain_opts.is_empty() {
+                    self.emit(
+                        None,
+                        EventBody::OptionsUpdated {
+                            options: domain_opts.clone(),
+                        },
+                        None,
+                    );
+                }
+                Ok((updated.applied_options, domain_opts))
+            }
+            Err(err)
+                if completed.requested_options_empty
+                    && completed.requested_policy.is_some()
+                    && is_unsupported_session_update(&err) =>
+            {
+                if let Some(policy) = completed.requested_policy {
+                    self.cfg.permission_policy = policy;
+                }
+                Ok((BTreeMap::new(), Vec::new()))
+            }
+            Err(err) => {
+                if let Some(prev) = completed.prev_policy {
+                    self.cfg.permission_policy = prev;
+                }
+                Err(map_update_process_error(&self.cfg.plugin_id, err))
+            }
+        };
+        let _ = completed.reply.send(outcome);
     }
 
     fn handle_plugin_msg(&mut self, msg: PluginMessage) {
@@ -738,6 +834,62 @@ fn parse_stop(raw: &str) -> StopReason {
         "refusal" => StopReason::Refusal,
         "cancelled" | "canceled" => StopReason::Cancelled,
         _ => StopReason::EndTurn,
+    }
+}
+
+fn is_unsupported_session_update(err: &PluginProcessError) -> bool {
+    match err {
+        PluginProcessError::RemoteError { code, message, .. } => {
+            let code_l = code.to_ascii_lowercase();
+            let msg_l = message.to_ascii_lowercase();
+            let code_unsupported = matches!(
+                code_l.as_str(),
+                "unknown_message"
+                    | "unknown_type"
+                    | "unsupported"
+                    | "unsupported_message"
+                    | "unsupported_operation"
+                    | "not_implemented"
+                    | "unimplemented"
+            );
+            let msg_unsupported = msg_l.contains("unknown variant")
+                || msg_l.contains("unknown message")
+                || msg_l.contains("unknown type")
+                || msg_l.contains("unrecognized message")
+                || msg_l.contains("unsupported message")
+                || msg_l.contains("unsupported operation")
+                || (msg_l.contains("session_update")
+                    && (msg_l.contains("unsupported")
+                        || msg_l.contains("unknown")
+                        || msg_l.contains("not implemented")
+                        || msg_l.contains("unimplemented")));
+            code_unsupported || msg_unsupported
+        }
+        PluginProcessError::Protocol { message, .. } => {
+            let msg_l = message.to_ascii_lowercase();
+            msg_l.contains("unknown variant")
+                || msg_l.contains("unknown message")
+                || msg_l.contains("unsupported")
+        }
+        _ => false,
+    }
+}
+
+fn map_update_process_error(plugin_id: &str, err: PluginProcessError) -> DriverError {
+    if is_unsupported_session_update(&err) {
+        return DriverError::UnsupportedCapability(format!(
+            "plugin '{plugin_id}' does not support live session option updates: {err}"
+        ));
+    }
+    match err {
+        PluginProcessError::RemoteError { code, message, .. }
+            if code == "session_update_failed"
+                || code == "invalid_input"
+                || code == "invalid_option" =>
+        {
+            DriverError::InvalidInput(message)
+        }
+        other => DriverError::Protocol(other.to_string()),
     }
 }
 

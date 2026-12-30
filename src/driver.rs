@@ -29,6 +29,8 @@ pub enum DriverError {
     ElicitationNotFound(String),
     #[error("invalid driver state: {0}")]
     InvalidState(String),
+    #[error("invalid driver input: {0}")]
+    InvalidInput(String),
     #[error("driver I/O error: {0}")]
     Io(String),
 }
@@ -77,6 +79,8 @@ pub struct DriverLaunchConfig {
     pub env: BTreeMap<String, String>,
 }
 
+pub type DriverSessionUpdateOutcome = (BTreeMap<String, Value>, Vec<OptionDescriptor>);
+
 #[derive(Debug)]
 pub enum DriverCommand {
     Prompt {
@@ -98,6 +102,11 @@ pub enum DriverCommand {
         request_id: String,
         submission: ElicitationSubmission,
         reply: oneshot::Sender<Result<(), DriverError>>,
+    },
+    UpdateSession {
+        options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+        reply: oneshot::Sender<Result<DriverSessionUpdateOutcome, DriverError>>,
     },
     Close,
 }
