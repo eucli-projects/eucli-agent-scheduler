@@ -1,3 +1,6 @@
+use std::io::{BufRead, BufReader, Write};
+use std::process::ExitCode;
+
 use eucli_agent_scheduler::event::now_rfc3339;
 use eucli_agent_scheduler::plugin::protocol::{
     PluginMessage, WireManagedProcess, WireManagedProcessKind,
@@ -19,6 +22,42 @@ impl Drop for ManagedMockProcess {
     }
 }
 
+pub(super) fn run_sleep_tree(depth: usize) -> ExitCode {
+    let mut child_guard: Option<std::process::Child> = None;
+    let mut pids = vec![std::process::id().to_string()];
+    if depth > 0
+        && let Ok(exe) = std::env::current_exe()
+        && let Ok(mut child) = std::process::Command::new(exe)
+            .arg("--sleep-tree")
+            .arg((depth - 1).to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    {
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout);
+            let mut ready_line = String::new();
+            let _ = reader.read_line(&mut ready_line);
+            if let Some(rest) = ready_line.trim().strip_prefix("ready:") {
+                for pid in rest.split(',').filter(|s| !s.is_empty()) {
+                    pids.push(pid.to_string());
+                }
+            }
+        }
+        child_guard = Some(child);
+    }
+    println!("ready:{}", pids.join(","));
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    if let Some(mut child) = child_guard {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    ExitCode::SUCCESS
+}
+
 fn spawn_sleep_worker() -> Option<std::process::Child> {
     let exe = std::env::current_exe().ok()?;
     std::process::Command::new(exe)
@@ -28,6 +67,24 @@ fn spawn_sleep_worker() -> Option<std::process::Child> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()
+}
+
+fn spawn_sleep_tree(depth: usize) -> Option<std::process::Child> {
+    let exe = std::env::current_exe().ok()?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--sleep-tree")
+        .arg(depth.to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        let _ = reader.read_line(&mut ready_line);
+    }
+    Some(child)
 }
 
 fn emit_processes_updated(g: &MockState, out: &OutTx) {
@@ -45,10 +102,14 @@ fn new_managed_proc(
     command: String,
     cwd: Option<String>,
     session_ids: Vec<String>,
-    spawn_child: bool,
+    tree_depth: Option<usize>,
 ) -> ManagedMockProcess {
-    let child = spawn_child.then(spawn_sleep_worker).flatten();
-    let pid = if spawn_child {
+    let child = match tree_depth {
+        Some(0) => spawn_sleep_worker(),
+        Some(depth) => spawn_sleep_tree(depth),
+        None => None,
+    };
+    let pid = if tree_depth.is_some() {
         child.as_ref().map(std::process::Child::id)
     } else {
         Some(std::process::id())
@@ -71,6 +132,7 @@ pub(super) fn maybe_report_initial_processes(g: &mut MockState, out: &OutTx) {
     if !g.flag("MOCK_PLUGIN_REPORT_PROCESSES", "reportProcesses") {
         return;
     }
+    let depth = g.tree_depth();
     if g.flag("MOCK_PLUGIN_REPORT_SHARED_PROCESS", "reportSharedProcess") {
         g.managed_processes.insert(
             "proc-shared".into(),
@@ -80,7 +142,7 @@ pub(super) fn maybe_report_initial_processes(g: &mut MockState, out: &OutTx) {
                 "mock-shared-agent --acp".into(),
                 None,
                 Vec::new(),
-                true,
+                Some(depth),
             ),
         );
     }
@@ -96,7 +158,7 @@ pub(super) fn maybe_report_initial_processes(g: &mut MockState, out: &OutTx) {
                 "mock-inprocess-worker".into(),
                 None,
                 Vec::new(),
-                false,
+                None,
             ),
         );
     }
@@ -114,6 +176,7 @@ pub(super) fn maybe_register_session_process(
     if !g.flag("MOCK_PLUGIN_REPORT_PROCESSES", "reportProcesses") {
         return;
     }
+    let depth = g.tree_depth();
     if g.flag("MOCK_PLUGIN_SHARED_ONLY", "sharedOnly") {
         let entry = g
             .managed_processes
@@ -125,7 +188,7 @@ pub(super) fn maybe_register_session_process(
                     "mock-shared-daemon --acp".into(),
                     None,
                     Vec::new(),
-                    true,
+                    Some(depth),
                 )
             });
         if !entry.info.session_ids.iter().any(|id| id == session_id) {
@@ -148,7 +211,7 @@ pub(super) fn maybe_register_session_process(
             format!("mock-agent-worker --session {session_id}"),
             Some(cwd.to_string()),
             vec![session_id.to_string()],
-            true,
+            Some(depth),
         ),
     );
     emit_processes_updated(g, out);

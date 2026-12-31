@@ -17,7 +17,8 @@ use eucli_agent_scheduler::plugin::protocol::{
 };
 use processes::{
     ManagedMockProcess, handle_process_stop, maybe_register_session_process,
-    maybe_report_initial_processes, remove_session_process, simulate_managed_process_exit,
+    maybe_report_initial_processes, remove_session_process, run_sleep_tree,
+    simulate_managed_process_exit,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -65,6 +66,13 @@ impl MockState {
                 .unwrap_or(false)
     }
 
+    pub(crate) fn tree_depth(&self) -> usize {
+        self.plugin_config
+            .get("spawnTreeDepth")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    }
+
     fn steer_outcome(&self) -> Option<String> {
         let env = env_str("MOCK_PLUGIN_STEER_OUTCOME");
         if !env.is_empty() {
@@ -84,6 +92,13 @@ async fn main() -> ExitCode {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         return ExitCode::SUCCESS;
+    }
+    if let Some(depth) = args.iter().enumerate().find_map(|(i, a)| {
+        (a == "--sleep-tree")
+            .then(|| args.get(i + 1).and_then(|v| v.parse::<usize>().ok()))
+            .flatten()
+    }) {
+        return run_sleep_tree(depth);
     }
     if let Some(dir) = args.iter().enumerate().find_map(|(i, a)| {
         a.strip_prefix("--data-migration=").or_else(|| {

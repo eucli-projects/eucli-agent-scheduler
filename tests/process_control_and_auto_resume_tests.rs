@@ -1,6 +1,7 @@
-use std::collections::HashSet;
-use std::io::{Cursor, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::PathBuf;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,9 @@ use eucli_agent_scheduler::plugin::host::PluginHost;
 use eucli_agent_scheduler::plugin::lifecycle::PluginLifecycleManager;
 use eucli_agent_scheduler::plugin::manifest::{
     PLUGIN_PROTOCOL_VERSION, PluginCapabilities, PluginManifest,
+};
+use eucli_agent_scheduler::plugin::process_metrics::{
+    ProcessTableSnapshot, query_process_memory_bytes,
 };
 use eucli_agent_scheduler::plugin::store_index::StoreIndexClient;
 use eucli_agent_scheduler::plugin::{DrainSessionsHook, HostLifecycleHooks};
@@ -1034,6 +1038,132 @@ async fn shared_process_stop_and_crash_close_sessions_and_allow_auto_resume() {
         .await;
     assert_eq!(recovered["record"]["resume_count"], 2);
     assert!(recovered["record"]["last_error"].is_null());
+
+    h.shutdown().await;
+}
+
+#[test]
+fn live_os_process_table_snapshot_measures_real_multi_level_subprocess_tree() {
+    let mut launcher = StdCommand::new(env!("CARGO_BIN_EXE_mock_agent_plugin"))
+        .args(["--sleep-tree", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn 3-level sleep tree");
+
+    let mut ready_line = String::new();
+    {
+        let stdout = launcher.stdout.take().expect("launcher stdout");
+        BufReader::new(stdout)
+            .read_line(&mut ready_line)
+            .expect("read ready line");
+    }
+    let pids: Vec<u32> = ready_line
+        .trim()
+        .strip_prefix("ready:")
+        .expect("ready:<pids> prefix")
+        .split(',')
+        .map(|s| s.parse::<u32>().expect("numeric pid"))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        3,
+        "expected root + child + grandchild: {pids:?}"
+    );
+    let (root_pid, mid_pid, leaf_pid) = (pids[0], pids[1], pids[2]);
+    assert_eq!(root_pid, launcher.id());
+
+    let single_root = query_process_memory_bytes(root_pid).expect("single root memory");
+    assert!(single_root > 0);
+
+    let snap = ProcessTableSnapshot::capture();
+    let mut cache = HashMap::new();
+    let full = snap.measure_subtree(root_pid, &HashSet::new(), &mut cache);
+    assert_eq!(full.child_process_count, 2);
+    assert!(full.counted_pids.contains(&root_pid));
+    assert!(full.counted_pids.contains(&mid_pid));
+    assert!(full.counted_pids.contains(&leaf_pid));
+
+    // Excluding mid_pid must prune both mid_pid and its descendant leaf_pid.
+    let pruned = snap.measure_subtree(root_pid, &HashSet::from([mid_pid]), &mut cache);
+    assert_eq!(pruned.child_process_count, 0);
+    assert_eq!(pruned.counted_pids, vec![root_pid]);
+    let pruned_mem = pruned.memory_bytes.expect("pruned root memory");
+    assert!(pruned_mem > 0);
+    assert_eq!(Some(pruned_mem), cache[&root_pid]);
+    assert!(
+        full.memory_bytes.expect("full subtree memory") > pruned_mem,
+        "expected subtree memory {:?} > single root {pruned_mem}",
+        full.memory_bytes
+    );
+    assert!(single_root > 0);
+
+    drop(launcher.stdin.take());
+    let _ = launcher.wait();
+}
+
+#[tokio::test]
+async fn processes_endpoint_aggregates_managed_subtree_memory_without_double_counting_host() {
+    let h = ProcessTestHarness::new();
+    h.import_plugin(
+        "tree-plugin",
+        true,
+        json!({
+            "reportProcesses": true,
+            "sharedOnly": true,
+            "spawnTreeDepth": 2
+        }),
+    )
+    .await;
+
+    let (sid, _) = h.create_session("tree-plugin", None).await;
+    h.wait_session_until(&sid, "idle", |d| d["record"]["state"] == "idle")
+        .await;
+
+    let (status, procs) = h
+        .req("GET", "/v1/processes", Some(MASTER_TOKEN), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "list processes failed: {procs}");
+    assert_eq!(procs["total_host_processes"], 1);
+    assert_eq!(procs["total_agent_processes"], 1);
+
+    let group = &procs["plugins"][0];
+    assert_eq!(group["plugin_id"], "tree-plugin");
+    let host_mem = group["host_memory_bytes"].as_u64().expect("host memory");
+    assert!(host_mem > 0);
+
+    let shared = &group["processes"][0];
+    assert_eq!(shared["process_id"], "shared:default");
+    assert_eq!(shared["child_process_count"], 2);
+    let shared_pid = shared["pid"].as_u64().expect("shared pid") as u32;
+    let shared_mem = shared["memory_bytes"].as_u64().expect("shared memory");
+    let single_wrapper_mem =
+        query_process_memory_bytes(shared_pid).expect("wrapper single-pid memory");
+    assert!(
+        shared_mem > single_wrapper_mem,
+        "expected managed subtree memory {shared_mem} > single wrapper {single_wrapper_mem}"
+    );
+
+    // Host memory excludes the managed agent subtree, so total == host + managed (no double count).
+    let total_mem = procs["total_memory_bytes"].as_u64().unwrap();
+    assert_eq!(total_mem, host_mem + shared_mem);
+
+    // Stopping managed process cleans up the tree cleanly.
+    let (stop_status, _) = h
+        .req(
+            "POST",
+            "/v1/plugins/tree-plugin/processes/stop",
+            Some(MASTER_TOKEN),
+            Some(json!({ "process_id": "shared:default" })),
+        )
+        .await;
+    assert_eq!(stop_status, StatusCode::OK);
+
+    let (_, after_stop) = h
+        .req("GET", "/v1/processes", Some(MASTER_TOKEN), None)
+        .await;
+    assert_eq!(after_stop["total_agent_processes"], 0);
 
     h.shutdown().await;
 }
