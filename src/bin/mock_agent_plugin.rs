@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use eucli_agent_scheduler::event::now_rfc3339;
 use eucli_agent_scheduler::plugin::manifest::PluginCapabilities;
 use eucli_agent_scheduler::plugin::protocol::{
     HostMessage, MigrationReport, MigrationState, MigrationStatus, PluginEnvelope, PluginMessage,
-    SessionOpenMode, WireContentBlock, WireElicitationField, WireEventBody, WireOptionDescriptor,
-    WirePermissionOption, WireUsage, decode_host_line, encode_plugin_line,
+    SessionOpenMode, WireContentBlock, WireElicitationField, WireEventBody, WireManagedProcess,
+    WireManagedProcessKind, WireOptionDescriptor, WirePermissionOption, WireUsage,
+    decode_host_line, encode_plugin_line,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -39,11 +41,26 @@ struct MockSession {
     active_turn: Option<ActiveTurn>,
 }
 
+struct ManagedMockProcess {
+    info: WireManagedProcess,
+    child: Option<std::process::Child>,
+}
+
+impl Drop for ManagedMockProcess {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[derive(Default)]
 struct MockState {
     capabilities: PluginCapabilities,
     plugin_config: BTreeMap<String, Value>,
     sessions: HashMap<String, MockSession>,
+    managed_processes: BTreeMap<String, ManagedMockProcess>,
     perm_waiters: HashMap<String, oneshot::Sender<PermReply>>,
     elic_waiters: HashMap<String, oneshot::Sender<ElicReply>>,
 }
@@ -73,6 +90,11 @@ impl MockState {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--sleep-worker") {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return ExitCode::SUCCESS;
+    }
     if let Some(dir) = args.iter().enumerate().find_map(|(i, a)| {
         a.strip_prefix("--data-migration=").or_else(|| {
             (a == "--data-migration")
@@ -186,6 +208,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                 capabilities,
                 options,
             });
+            maybe_report_initial_processes(&mut g, out);
         }
         H::Ping { sequence } => {
             if !state
@@ -206,8 +229,16 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                     let _ = a.cancel_tx.send(true);
                 }
             }
+            g.managed_processes.clear();
             let _ = out.send(P::Stopped { request_id });
             return true;
+        }
+        H::ProcessStop {
+            request_id,
+            process_id,
+            ..
+        } => {
+            handle_process_stop(request_id, process_id, state, out);
         }
         H::SessionOptions {
             request_id,
@@ -226,6 +257,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
             session_id,
             mode,
             external_session_id,
+            cwd,
             options,
             ..
         } => {
@@ -265,6 +297,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                             active_turn: None,
                         },
                     );
+                    maybe_register_session_process(&mut g, &session_id, &cwd, out);
                     P::SessionOpened {
                         request_id,
                         session_id,
@@ -335,11 +368,13 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
             session_id,
             ..
         } => {
-            if let Some(mut s) = state.lock().unwrap().sessions.remove(&session_id)
+            let mut g = state.lock().unwrap();
+            if let Some(mut s) = g.sessions.remove(&session_id)
                 && let Some(a) = s.active_turn.take()
             {
                 let _ = a.cancel_tx.send(true);
             }
+            remove_session_process(&mut g, &session_id, out);
             let _ = out.send(P::SessionClosed {
                 request_id,
                 session_id,
@@ -794,4 +829,137 @@ fn env_str(key: &str) -> String {
 }
 fn env_flag(key: &str) -> bool {
     matches!(env_str(key).as_str(), "1" | "true" | "TRUE")
+}
+
+fn spawn_sleep_worker() -> Option<std::process::Child> {
+    let exe = std::env::current_exe().ok()?;
+    std::process::Command::new(exe)
+        .arg("--sleep-worker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn emit_processes_updated(g: &MockState, out: &OutTx) {
+    let processes = g
+        .managed_processes
+        .values()
+        .map(|entry| entry.info.clone())
+        .collect();
+    let _ = out.send(PluginMessage::ProcessesUpdated { processes });
+}
+
+fn maybe_report_initial_processes(g: &mut MockState, out: &OutTx) {
+    if !g.flag("MOCK_PLUGIN_REPORT_PROCESSES", "reportProcesses") {
+        return;
+    }
+    if g.flag("MOCK_PLUGIN_REPORT_SHARED_PROCESS", "reportSharedProcess") {
+        let child = spawn_sleep_worker();
+        let pid = child.as_ref().map(std::process::Child::id);
+        g.managed_processes.insert(
+            "proc-shared".into(),
+            ManagedMockProcess {
+                info: WireManagedProcess {
+                    process_id: "proc-shared".into(),
+                    kind: WireManagedProcessKind::Shared,
+                    pid,
+                    command: "mock-shared-agent --acp".into(),
+                    cwd: None,
+                    session_ids: Vec::new(),
+                    started_at: now_rfc3339(),
+                },
+                child,
+            },
+        );
+    }
+    if g.flag(
+        "MOCK_PLUGIN_REPORT_SAME_PID_PROCESS",
+        "reportSamePidProcess",
+    ) {
+        g.managed_processes.insert(
+            "proc-inprocess".into(),
+            ManagedMockProcess {
+                info: WireManagedProcess {
+                    process_id: "proc-inprocess".into(),
+                    kind: WireManagedProcessKind::Shared,
+                    pid: Some(std::process::id()),
+                    command: "mock-inprocess-worker".into(),
+                    cwd: None,
+                    session_ids: Vec::new(),
+                    started_at: now_rfc3339(),
+                },
+                child: None,
+            },
+        );
+    }
+    if !g.managed_processes.is_empty() {
+        emit_processes_updated(g, out);
+    }
+}
+
+fn maybe_register_session_process(g: &mut MockState, session_id: &str, cwd: &str, out: &OutTx) {
+    if !g.flag("MOCK_PLUGIN_REPORT_PROCESSES", "reportProcesses") {
+        return;
+    }
+    if let Some(shared) = g.managed_processes.get_mut("proc-shared")
+        && !shared.info.session_ids.iter().any(|id| id == session_id)
+    {
+        shared.info.session_ids.push(session_id.to_string());
+    }
+    let proc_id = format!("proc-{session_id}");
+    let child = spawn_sleep_worker();
+    let pid = child.as_ref().map(std::process::Child::id);
+    g.managed_processes.insert(
+        proc_id.clone(),
+        ManagedMockProcess {
+            info: WireManagedProcess {
+                process_id: proc_id,
+                kind: WireManagedProcessKind::Session,
+                pid,
+                command: format!("mock-agent-worker --session {session_id}"),
+                cwd: Some(cwd.to_string()),
+                session_ids: vec![session_id.to_string()],
+                started_at: now_rfc3339(),
+            },
+            child,
+        },
+    );
+    emit_processes_updated(g, out);
+}
+
+fn remove_session_process(g: &mut MockState, session_id: &str, out: &OutTx) {
+    let proc_id = format!("proc-{session_id}");
+    let mut changed = g.managed_processes.remove(&proc_id).is_some();
+    for entry in g.managed_processes.values_mut() {
+        let before = entry.info.session_ids.len();
+        entry.info.session_ids.retain(|id| id != session_id);
+        if entry.info.session_ids.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        emit_processes_updated(g, out);
+    }
+}
+
+fn handle_process_stop(request_id: String, process_id: String, state: &SharedState, out: &OutTx) {
+    let mut g = state.lock().unwrap();
+    if g.managed_processes.remove(&process_id).is_some() {
+        emit_processes_updated(&g, out);
+        let _ = out.send(PluginMessage::ProcessStopped {
+            request_id,
+            process_id,
+            stopped: true,
+            error: None,
+        });
+    } else {
+        let _ = out.send(PluginMessage::ProcessStopped {
+            request_id,
+            process_id: process_id.clone(),
+            stopped: false,
+            error: Some(format!("managed process '{process_id}' not found")),
+        });
+    }
 }

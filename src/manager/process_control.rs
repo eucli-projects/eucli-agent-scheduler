@@ -1,0 +1,84 @@
+use crate::plugin::process_registry::RunningProcessesReport;
+use crate::session::SessionHandle;
+
+use super::{ManagerError, SessionManager};
+
+impl SessionManager {
+    /// Lists all running plugin adapter host processes and their plugin-reported
+    /// managed agent processes with live memory usage and deduplicated totals.
+    pub fn list_running_processes(&self) -> RunningProcessesReport {
+        self.plugin_host.list_running_processes()
+    }
+
+    /// Stops all active sessions belonging to `plugin_id`, waits for them to reach
+    /// `Stopped` without deleting history, and returns the sorted list of closed session IDs.
+    pub async fn drain_session_ids_for_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<String>, ManagerError> {
+        let (mut closed_ids, matching): (Vec<String>, Vec<SessionHandle>) = {
+            let mut guard = self.lock_active()?;
+            guard.retain(|_, entry| !entry.handle.is_finished());
+            let mut ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.plugin_id == plugin_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.sort();
+            let handles = ids
+                .iter()
+                .filter_map(|id| guard.remove(id).map(|entry| entry.handle))
+                .collect();
+            (ids, handles)
+        };
+
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let reason = format!("plugin '{plugin_id}' drained");
+        let tasks: Vec<_> = matching
+            .into_iter()
+            .map(|handle| {
+                let stop_reason = reason.clone();
+                tokio::spawn(async move {
+                    let _ = handle.stop(stop_reason).await;
+                })
+            })
+            .collect();
+        for task in tasks {
+            let _ = task.await;
+        }
+        closed_ids.sort();
+        Ok(closed_ids)
+    }
+
+    /// Cleanly stops all active sessions belonging to `plugin_id` (preserving history)
+    /// and then stops the plugin adapter host process while keeping the plugin enabled.
+    pub async fn stop_plugin_host(&self, plugin_id: &str) -> Result<Vec<String>, ManagerError> {
+        if self.plugin_host.get_plugin(plugin_id).is_none() {
+            return Err(ManagerError::UnknownPlugin(plugin_id.to_string()));
+        }
+        let closed_session_ids = self.drain_session_ids_for_plugin(plugin_id).await?;
+        self.plugin_host.stop_plugin_host(plugin_id).await?;
+        Ok(closed_session_ids)
+    }
+
+    /// Stops a specific plugin-managed agent subprocess via the running plugin adapter host.
+    pub async fn stop_managed_process(
+        &self,
+        plugin_id: &str,
+        process_id: &str,
+    ) -> Result<bool, ManagerError> {
+        let trimmed = process_id.trim();
+        if trimmed.is_empty() {
+            return Err(ManagerError::InvalidInput(
+                "process_id must not be empty".to_string(),
+            ));
+        }
+        Ok(self
+            .plugin_host
+            .stop_managed_process(plugin_id, trimmed, "stopped by operator")
+            .await?)
+    }
+}

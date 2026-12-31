@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::driver::{DriverCommand, DriverError, DriverSignal, PermissionDecision};
@@ -15,8 +15,9 @@ use crate::event::{
 use crate::store::{SessionRecord, Store};
 
 use super::actor_types::{
-    CompletedSteer, CompletedUpdate, ContentBlocks, PendingSteerFuture, PendingUpdateFuture,
-    PreparedSteer, PreparedUpdate, QueuedPrompt, format_config_value,
+    ActorCommand, ActorLifecycle, CompletedSteer, CompletedUpdate, ContentBlocks,
+    PendingSteerFuture, PendingUpdateFuture, PreparedSteer, PreparedUpdate, QueuedPrompt,
+    format_config_value,
 };
 use super::subscription::hydrate_resumed_state;
 use super::{PromptEnqueueResult, SessionDetail, SessionError, SteerResult, summarize_blocks_text};
@@ -24,50 +25,13 @@ use super::{PromptEnqueueResult, SessionDetail, SessionError, SteerResult, summa
 const DRIVER_EXIT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_TIMER_DISARMED_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
-type DriverRpcReply<T> =
-    oneshot::Sender<Result<oneshot::Receiver<Result<T, DriverError>>, SessionError>>;
-
-enum ActorLifecycle {
-    Starting {
-        resume: bool,
-    },
-    Active,
-    Stopping {
-        reason: String,
-        closing_replies: Vec<oneshot::Sender<Result<(), SessionError>>>,
-    },
-    Terminated,
-}
-
-pub(super) enum ActorCommand {
-    GetDetail(oneshot::Sender<SessionDetail>),
-    Prompt(
-        ContentBlocks,
-        bool,
-        oneshot::Sender<Result<PromptEnqueueResult, SessionError>>,
-    ),
-    Steer(
-        ContentBlocks,
-        oneshot::Sender<Result<SteerResult, SessionError>>,
-    ),
-    UpdateSession {
-        options: BTreeMap<String, Value>,
-        permission_policy: Option<PermissionPolicy>,
-        reply: oneshot::Sender<Result<SessionDetail, SessionError>>,
-    },
-    Cancel(oneshot::Sender<Result<(), SessionError>>),
-    AnswerPermission(String, PermissionDecision, DriverRpcReply<()>),
-    AnswerElicitation(String, ElicitationSubmission, DriverRpcReply<()>),
-    Stop(String, oneshot::Sender<Result<(), SessionError>>),
-    Subscribe(oneshot::Sender<broadcast::Receiver<Event>>),
-}
-
 pub struct SessionActor {
     record: SessionRecord,
     snapshot: ProgressSnapshot,
     store: Store,
     driver_cmd_tx: mpsc::UnboundedSender<DriverCommand>,
     events_tx: broadcast::Sender<Event>,
+    ready_tx: watch::Sender<Option<Result<(), String>>>,
     next_turn: u64,
     running_turn: Option<u64>,
     queue: VecDeque<QueuedPrompt>,
@@ -82,6 +46,7 @@ impl SessionActor {
         store: Store,
         driver_cmd_tx: mpsc::UnboundedSender<DriverCommand>,
         events_tx: broadcast::Sender<Event>,
+        ready_tx: watch::Sender<Option<Result<(), String>>>,
         idle_ttl_secs: u64,
     ) -> Self {
         let (snapshot, next_turn) = if resume {
@@ -100,6 +65,7 @@ impl SessionActor {
             store,
             driver_cmd_tx,
             events_tx,
+            ready_tx,
             next_turn,
             running_turn: None,
             queue: VecDeque::new(),
@@ -110,6 +76,17 @@ impl SessionActor {
             actor.sync_store_state();
         }
         actor
+    }
+
+    fn notify_ready(&self, result: Result<(), String>) {
+        self.ready_tx.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(result);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn is_terminated(&self) -> bool {
@@ -808,6 +785,7 @@ impl SessionActor {
         if !options.is_empty() {
             self.emit_event(None, EventBody::OptionsUpdated { options }, None);
         }
+        self.notify_ready(Ok(()));
         self.dispatch_next_if_ready();
     }
 
@@ -895,6 +873,7 @@ impl SessionActor {
                 if self.running_turn.is_none() {
                     self.set_state(SessionState::Idle);
                 }
+                self.notify_ready(Ok(()));
             }
             _ => {}
         }
@@ -930,15 +909,20 @@ impl SessionActor {
         self.running_turn = None;
         self.record.pid = None;
 
-        let (final_state, terminal_event) = if is_error {
+        let (final_state, ready_err, terminal_event) = if is_error {
             self.record.last_error = Some(reason.clone());
             (
                 SessionState::Error,
+                reason.clone(),
                 EventBody::SessionError { error: reason },
             )
         } else {
             let reason = stop_reason.unwrap_or(reason);
-            (SessionState::Stopped, EventBody::SessionStopped { reason })
+            (
+                SessionState::Stopped,
+                reason.clone(),
+                EventBody::SessionStopped { reason },
+            )
         };
 
         self.record.state = final_state;
@@ -948,6 +932,7 @@ impl SessionActor {
         self.snapshot.pending_permissions.clear();
         self.snapshot.pending_elicitation = None;
         self.sync_store_state();
+        self.notify_ready(Err(ready_err));
 
         for reply in closing_replies {
             let _ = reply.send(Ok(()));

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -12,10 +12,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
 
+use crate::event::now_rfc3339;
 use crate::plugin::manifest::PluginCapabilities;
 use crate::plugin::protocol::{
     HostEnvelope, HostMessage, PluginMessage, SessionOpenMode, WireContentBlock,
-    WireOptionDescriptor, decode_plugin_line, encode_host_line,
+    WireManagedProcess, WireOptionDescriptor, decode_plugin_line, encode_host_line,
 };
 
 pub use super::process_ops::{
@@ -183,10 +184,12 @@ impl ProcessState {
 struct ProcessInner {
     plugin_id: String,
     pid: Option<u32>,
+    started_at: String,
     control_rpc_timeout: Duration,
     alive: AtomicBool,
     graceful_stop_ack: AtomicBool,
     state: Mutex<ProcessState>,
+    reported_processes: RwLock<Vec<WireManagedProcess>>,
     write_tx: mpsc::UnboundedSender<HostMessage>,
     shutdown_notify: Notify,
     exit_rx: watch::Receiver<Option<ProcessExitInfo>>,
@@ -205,6 +208,9 @@ impl ProcessInner {
             s.pending_rpcs.clear();
             s.pending_pongs.clear();
             s.session_channels.clear();
+        }
+        if let Ok(mut procs) = self.reported_processes.write() {
+            procs.clear();
         }
         self.shutdown_notify.notify_waiters();
     }
@@ -326,6 +332,7 @@ impl PluginProcessHandle {
         let inner = Arc::new(ProcessInner {
             plugin_id: cfg.plugin_id.clone(),
             pid: child.id(),
+            started_at: now_rfc3339(),
             control_rpc_timeout: cfg.control_rpc_timeout,
             alive: AtomicBool::new(true),
             graceful_stop_ack: AtomicBool::new(false),
@@ -333,6 +340,7 @@ impl PluginProcessHandle {
                 kill_tx: Some(kill_tx),
                 ..ProcessState::default()
             }),
+            reported_processes: RwLock::new(Vec::new()),
             write_tx,
             shutdown_notify: Notify::new(),
             exit_rx,
@@ -398,6 +406,19 @@ impl PluginProcessHandle {
     }
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
+    }
+    pub fn started_at(&self) -> &str {
+        &self.inner.started_at
+    }
+    pub fn reported_processes(&self) -> Vec<WireManagedProcess> {
+        if !self.is_alive() {
+            return Vec::new();
+        }
+        self.inner
+            .reported_processes
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
     pub fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::SeqCst)
@@ -537,6 +558,29 @@ impl PluginProcessHandle {
                 self.inner.check_err("session_close_failed", error)
             }
             other => Err(self.inner.unexpected("session_closed", other)),
+        }
+    }
+
+    pub async fn stop_managed_process(&self, process_id: &str, reason: &str) -> ProcResult<bool> {
+        let id = next_req_id("proc-stop");
+        let msg = HostMessage::ProcessStop {
+            request_id: id.clone(),
+            process_id: process_id.into(),
+            reason: reason.into(),
+        };
+        match self
+            .inner
+            .send_rpc("process_stop", id, msg, DEFAULT_CONTROL_RPC_TIMEOUT)
+            .await?
+        {
+            PluginMessage::ProcessStopped { stopped, error, .. } => {
+                self.inner.check_err("process_stop_failed", error)?;
+                if stopped && let Ok(mut procs) = self.inner.reported_processes.write() {
+                    procs.retain(|p| p.process_id != process_id);
+                }
+                Ok(stopped)
+            }
+            other => Err(self.inner.unexpected("process_stopped", other)),
         }
     }
 
@@ -756,6 +800,12 @@ fn spawn_tasks(
 
 fn dispatch_msg(inner: &ProcessInner, msg: PluginMessage) {
     use PluginMessage as P;
+    if let P::ProcessesUpdated { processes } = msg {
+        if let Ok(mut guard) = inner.reported_processes.write() {
+            *guard = processes;
+        }
+        return;
+    }
     let mut s = inner.lock();
     if let P::Pong { sequence } = &msg {
         if let Some(tx) = s.pending_pongs.remove(sequence) {
@@ -770,6 +820,7 @@ fn dispatch_msg(inner: &ProcessInner, msg: PluginMessage) {
         | P::SessionOpened { request_id, .. }
         | P::SessionUpdated { request_id, .. }
         | P::SessionClosed { request_id, .. }
+        | P::ProcessStopped { request_id, .. }
         | P::SteerAck { request_id, .. } => Some(request_id.as_str()),
         P::Error { request_id, .. } => request_id.as_deref(),
         _ => None,

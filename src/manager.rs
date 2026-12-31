@@ -1,10 +1,13 @@
+mod process_control;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::attachments::{AttachmentError, AttachmentStore};
@@ -16,7 +19,7 @@ use crate::event::{
     ElicitationSubmission, Event, EventBody, PermissionPolicy, ProgressSnapshot, PromptInputBlock,
     SessionState, StoredContentBlock,
 };
-use crate::plugin::host::{PluginHealth, PluginHost, PluginSummary};
+use crate::plugin::host::{PluginHealth, PluginHost, PluginHostError, PluginSummary};
 use crate::session::{
     PromptEnqueueResult, SessionDetail, SessionError, SessionHandle, SessionSubscription,
     SteerResult, format_config_value, load_detail_from_store, replay_events_subscription,
@@ -93,6 +96,8 @@ pub enum ManagerError {
     UnknownPlugin(String),
     #[error("plugin unavailable: {0}")]
     PluginUnavailable(String),
+    #[error("plugin process error: {0}")]
+    PluginProcess(String),
     #[error("unsupported capability: {0}")]
     UnsupportedCapability(String),
     #[error("attachment error: {0}")]
@@ -105,6 +110,28 @@ pub enum ManagerError {
     Conflict(String),
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl From<PluginHostError> for ManagerError {
+    fn from(err: PluginHostError) -> Self {
+        match err {
+            PluginHostError::NotFound(id) => Self::UnknownPlugin(id),
+            PluginHostError::Disabled(id) => {
+                Self::PluginUnavailable(format!("plugin '{id}' is disabled"))
+            }
+            PluginHostError::Unavailable { plugin_id, reason } => {
+                Self::PluginUnavailable(format!("plugin '{plugin_id}' is unavailable: {reason}"))
+            }
+            PluginHostError::UnderMaintenance(id) => {
+                Self::Conflict(format!("plugin '{id}' is currently under maintenance"))
+            }
+            PluginHostError::Manifest { .. } => Self::InvalidInput(err.to_string()),
+            PluginHostError::Process(proc_err) => Self::PluginProcess(proc_err.to_string()),
+            PluginHostError::Io { .. } | PluginHostError::Json { .. } => {
+                Self::Internal(err.to_string())
+            }
+        }
+    }
 }
 
 impl From<StoreError> for ManagerError {
@@ -161,6 +188,7 @@ pub struct SessionManager {
     store: Store,
     driver: Arc<dyn AgentDriver>,
     active: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    resume_locks: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
 impl std::fmt::Debug for SessionManager {
@@ -191,6 +219,7 @@ impl SessionManager {
             store,
             driver,
             active: Arc::new(Mutex::new(HashMap::new())),
+            resume_locks: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -296,6 +325,19 @@ impl SessionManager {
         session_id: &str,
         params: ResumeSessionParams,
     ) -> Result<SessionDetail, ManagerError> {
+        let _resume_guard = self.session_resume_lock(session_id)?.lock_owned().await;
+        let handle = self.spawn_resumed_session_locked(session_id, params)?;
+        match handle.detail().await {
+            Ok(detail) => Ok(detail),
+            Err(_) => load_detail_from_store(&self.store, session_id).map_err(ManagerError::from),
+        }
+    }
+
+    fn spawn_resumed_session_locked(
+        &self,
+        session_id: &str,
+        params: ResumeSessionParams,
+    ) -> Result<SessionHandle, ManagerError> {
         if self.get_active_entry(session_id)?.is_some() {
             return Err(ManagerError::Conflict(format!(
                 "session '{session_id}' is already active"
@@ -310,7 +352,7 @@ impl SessionManager {
         let plugin = self.require_ready_plugin(&record.plugin_id)?;
         if !plugin.capabilities.resume {
             return Err(ManagerError::UnsupportedCapability(format!(
-                "plugin '{}' does not support session resume",
+                "plugin '{}' does not support resuming stopped sessions",
                 record.plugin_id
             )));
         }
@@ -375,10 +417,7 @@ impl SessionManager {
         };
 
         self.spawn_reaper(session_id.to_string(), handle.clone());
-        match handle.detail().await {
-            Ok(detail) => Ok(detail),
-            Err(_) => load_detail_from_store(&self.store, session_id).map_err(ManagerError::from),
-        }
+        Ok(handle)
     }
 
     pub fn resolve_prompt_blocks(
@@ -495,11 +534,68 @@ impl SessionManager {
         blocks: Vec<PromptInputBlock>,
         allow_queue: bool,
     ) -> Result<PromptEnqueueResult, ManagerError> {
-        let entry = self.require_active_entry(session_id, "accept prompts")?;
+        if let Some(entry) = self.get_active_entry(session_id)?
+            && entry.handle.is_ready()
+        {
+            let (stored_blocks, driver_blocks) =
+                self.resolve_prompt_blocks(&entry.plugin_id, blocks)?;
+            return entry
+                .handle
+                .prompt(stored_blocks, driver_blocks, allow_queue)
+                .await
+                .map_err(ManagerError::from);
+        }
+
+        let _resume_guard = self.session_resume_lock(session_id)?.lock_owned().await;
+        if let Some(entry) = self.get_active_entry(session_id)? {
+            let (stored_blocks, driver_blocks) =
+                self.resolve_prompt_blocks(&entry.plugin_id, blocks)?;
+            return entry
+                .handle
+                .prompt(stored_blocks, driver_blocks, allow_queue)
+                .await
+                .map_err(ManagerError::from);
+        }
+
+        let record = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| ManagerError::NotFound(session_id.to_string()))?;
+        if record.state != SessionState::Stopped {
+            return Err(ManagerError::Conflict(format!(
+                "session '{session_id}' is in state '{}' and cannot accept prompts",
+                record.state
+            )));
+        }
+
+        let plugin = self.require_ready_plugin(&record.plugin_id)?;
+        if !plugin.capabilities.resume {
+            return Err(ManagerError::UnsupportedCapability(format!(
+                "plugin '{}' does not support resuming stopped sessions",
+                record.plugin_id
+            )));
+        }
+        if record
+            .external_session_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(ManagerError::Conflict(format!(
+                "session '{session_id}' has no external_session_id and cannot be resumed"
+            )));
+        }
+
         let (stored_blocks, driver_blocks) =
-            self.resolve_prompt_blocks(&entry.plugin_id, blocks)?;
-        entry
-            .handle
+            self.resolve_prompt_blocks(&record.plugin_id, blocks)?;
+        let handle =
+            self.spawn_resumed_session_locked(session_id, ResumeSessionParams::default())?;
+        if let Err(err) = handle.wait_ready().await {
+            handle.wait_finished().await;
+            let _ = self.get_active_entry(session_id);
+            return Err(ManagerError::from(err));
+        }
+
+        handle
             .prompt(stored_blocks, driver_blocks, allow_queue)
             .await
             .map_err(ManagerError::from)
@@ -731,38 +827,9 @@ impl SessionManager {
 
     /// Stops all active sessions belonging to `plugin_id` and waits for them to finish.
     pub async fn drain_sessions_for_plugin(&self, plugin_id: &str) -> Result<usize, ManagerError> {
-        let matching: Vec<SessionHandle> = {
-            let mut guard = self.lock_active()?;
-            guard.retain(|_, entry| !entry.handle.is_finished());
-            let ids: Vec<String> = guard
-                .iter()
-                .filter(|(_, entry)| entry.plugin_id == plugin_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| guard.remove(&id).map(|entry| entry.handle))
-                .collect()
-        };
-
-        let count = matching.len();
-        if count == 0 {
-            return Ok(0);
-        }
-
-        let reason = format!("plugin '{plugin_id}' drained");
-        let tasks: Vec<_> = matching
-            .into_iter()
-            .map(|handle| {
-                let stop_reason = reason.clone();
-                tokio::spawn(async move {
-                    let _ = handle.stop(stop_reason).await;
-                })
-            })
-            .collect();
-        for task in tasks {
-            let _ = task.await;
-        }
-        Ok(count)
+        self.drain_session_ids_for_plugin(plugin_id)
+            .await
+            .map(|ids| ids.len())
     }
 
     /// Gracefully stops all active sessions and waits for their drivers/actors to exit.
@@ -811,6 +878,20 @@ impl SessionManager {
             "session '{id}' is in state '{}' and cannot {action}",
             record.state
         )))
+    }
+
+    fn session_resume_lock(&self, session_id: &str) -> Result<Arc<AsyncMutex<()>>, ManagerError> {
+        let mut locks = self
+            .resume_locks
+            .lock()
+            .map_err(|_| ManagerError::Internal("session resume locks poisoned".to_string()))?;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+        Ok(lock)
     }
 
     fn lock_active(&self) -> Result<MutexGuard<'_, HashMap<String, ActiveSession>>, ManagerError> {

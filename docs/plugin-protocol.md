@@ -55,6 +55,8 @@
 | 插件 → 宿主 | `ready` | 握手应答：回传 `pluginId`、生效 `capabilities` 与可选默认 `options` 目录 |
 | 宿主 ↔ 插件 | `ping` / `pong` | 周期存活心跳（携带递增 `sequence`），超时判死并触发故障隔离/重启 |
 | 宿主 → 插件 | `stop` | 优雅停机；插件回传 `stopped` 后退出，超时由宿主强杀 |
+| 插件 → 宿主 | `processes_updated` | 增量推送插件当前托管的底层 Agent 进程清单（区分 `shared` / `session` 进程、PID、命令、工作目录与关联会话） |
+| 宿主 ↔ 插件 | `process_stop` / `process_stopped` | 由操作者定点停止指定 `processId` 的受管子进程，插件回报停止结果或错误 |
 
 ### 2. 会话、多模态、插话与交互
 

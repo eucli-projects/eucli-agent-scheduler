@@ -52,6 +52,7 @@ impl From<ManagerError> for ApiError {
         let (status, code) = match &err {
             E::UnknownPlugin(_) | E::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             E::PluginUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "plugin_unavailable"),
+            E::PluginProcess(_) => (StatusCode::BAD_GATEWAY, "plugin_process_error"),
             E::UnsupportedCapability(_) => (StatusCode::BAD_REQUEST, "unsupported_capability"),
             E::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
             E::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
@@ -189,7 +190,10 @@ pub(super) async fn send_prompt_handler(
     Path(id): Path<String>,
     body: Result<Json<SendPromptRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PromptEnqueueResult>), ApiError> {
-    authorize_session(&state, &caller, &id)?;
+    let record = authorize_session(&state, &caller, &id)?;
+    if record.state == SessionState::Stopped {
+        require_plugin_allowed(&caller, &record.plugin_id)?;
+    }
     let req = parse_json(body)?;
     let blocks = extract_input_blocks(req.text, req.blocks)?;
     let res = state.manager.send_prompt(&id, blocks, req.queue).await?;

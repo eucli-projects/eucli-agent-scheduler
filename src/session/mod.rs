@@ -18,10 +18,9 @@ use crate::event::{
 };
 use crate::store::{SessionRecord, Store, StoreError};
 
-use actor::ActorCommand;
 pub use actor::SessionActor;
-use actor_types::ContentBlocks;
 pub(crate) use actor_types::format_config_value;
+use actor_types::{ActorCommand, ContentBlocks};
 pub use subscription::{SessionSubscription, load_detail_from_store, replay_events_subscription};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 256;
@@ -117,6 +116,7 @@ pub struct SessionHandle {
     id: String,
     store: Store,
     cmd_tx: mpsc::UnboundedSender<ActorCommand>,
+    ready: watch::Receiver<Option<Result<(), String>>>,
     finished: watch::Receiver<bool>,
 }
 
@@ -154,6 +154,7 @@ impl SessionHandle {
         let (driver_cmd_tx, driver_cmd_rx) = mpsc::unbounded_channel();
         let (driver_sig_tx, driver_sig_rx) = mpsc::unbounded_channel();
         let (events_tx, _) = broadcast::channel(broadcast_capacity.max(1));
+        let (ready_tx, ready_rx) = watch::channel(None);
         let (finished_tx, finished_rx) = watch::channel(false);
 
         let actor = SessionActor::new(
@@ -162,6 +163,7 @@ impl SessionHandle {
             store.clone(),
             driver_cmd_tx,
             events_tx,
+            ready_tx,
             idle_ttl_secs,
         );
         let driver_task = tokio::spawn(driver.spawn(launch_cfg, driver_cmd_rx, driver_sig_tx));
@@ -175,6 +177,7 @@ impl SessionHandle {
             id,
             store,
             cmd_tx,
+            ready: ready_rx,
             finished: finished_rx,
         }
     }
@@ -185,6 +188,24 @@ impl SessionHandle {
 
     pub fn is_finished(&self) -> bool {
         *self.finished.borrow()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self.ready.borrow().as_ref(), Some(Ok(())))
+    }
+
+    pub async fn wait_ready(&self) -> Result<(), SessionError> {
+        let mut rx = self.ready.clone();
+        let outcome = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| self.ended_error())?
+            .clone();
+        match outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(reason)) => Err(SessionError::InvalidState(reason)),
+            None => Err(self.ended_error()),
+        }
     }
 
     pub async fn wait_finished(&self) {
