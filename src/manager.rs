@@ -561,7 +561,7 @@ impl SessionManager {
             .store
             .get_session(session_id)?
             .ok_or_else(|| ManagerError::NotFound(session_id.to_string()))?;
-        if record.state != SessionState::Stopped {
+        if !matches!(record.state, SessionState::Stopped | SessionState::Error) {
             return Err(ManagerError::Conflict(format!(
                 "session '{session_id}' is in state '{}' and cannot accept prompts",
                 record.state

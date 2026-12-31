@@ -38,7 +38,7 @@
 - **会话调度与交互**（需 `own_sessions` 或 `all_sessions`）：
   - `POST /v1/sessions`（默认 `idle_ttl_secs = 0` 永不因空闲自动停机，仍支持显式传入正整数启用空闲 TTL）、`GET /v1/sessions`、`GET /v1/sessions/{id}`、`PATCH /v1/sessions/{id}`（会话选项与权限策略热更新/停机持久化更新）、`DELETE /v1/sessions/{id}`
   - `POST /v1/sessions/{id}/resume`（历史会话恢复，校验插件 `resume` 能力位）
-  - `POST /v1/sessions/{id}/prompts`（支持纯文本与多模态图片/资源内容块，图片校验插件 `multimodalImage` 能力位；若目标会话处于 `stopped` 且插件支持 `resume`，自动透明恢复后再投递）
+  - `POST /v1/sessions/{id}/prompts`（支持纯文本与多模态图片/资源内容块，图片校验插件 `multimodalImage` 能力位；若目标会话处于 `stopped` 或 `error` 且插件支持 `resume`，自动透明恢复后再投递）
   - `POST /v1/sessions/{id}/steer`（运行中插话，校验插件 `steering` 能力位）
   - `POST /v1/sessions/{id}/cancel`
   - `POST /v1/sessions/{id}/permissions/{req_id}`（危险操作权限审批）

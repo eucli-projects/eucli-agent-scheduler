@@ -831,19 +831,26 @@ fn dispatch_msg(inner: &ProcessInner, msg: PluginMessage) {
         let _ = tx.send(msg);
         return;
     }
+    let is_session_closed = matches!(&msg, P::SessionClosed { .. });
     let sid = match &msg {
         P::Event { session_id, .. }
         | P::TurnCompleted { session_id, .. }
         | P::PermissionRequest { session_id, .. }
-        | P::ElicitationRequest { session_id, .. } => Some(session_id.clone()),
+        | P::ElicitationRequest { session_id, .. }
+        | P::SessionClosed { session_id, .. } => Some(session_id.clone()),
         P::Error { session_id, .. } => session_id.clone(),
         _ => None,
     };
-    if let Some(sid) = sid
-        && let Some(tx) = s.session_channels.get(&sid)
-        && tx.send(msg).is_err()
-    {
-        s.session_channels.remove(&sid);
+    if let Some(sid) = sid {
+        if is_session_closed {
+            if let Some(tx) = s.session_channels.remove(&sid) {
+                let _ = tx.send(msg);
+            }
+        } else if let Some(tx) = s.session_channels.get(&sid)
+            && tx.send(msg).is_err()
+        {
+            s.session_channels.remove(&sid);
+        }
     }
 }
 

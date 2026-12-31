@@ -696,13 +696,13 @@ async fn processes_endpoint_stop_managed_process_stop_plugin_host_and_rbac() {
         StatusCode::FORBIDDEN
     );
 
-    // Stop a specific managed process via POST /v1/plugins/{id}/processes/stop.
+    // Stop a specific unattached managed process (proc-inprocess) via POST /v1/plugins/{id}/processes/stop.
     let (stop_proc_status, stop_proc_body) = h
         .req(
             "POST",
             "/v1/plugins/proc-alpha/processes/stop",
             Some(MASTER_TOKEN),
-            Some(json!({ "process_id": "proc-shared" })),
+            Some(json!({ "process_id": "proc-inprocess" })),
         )
         .await;
     assert_eq!(
@@ -712,10 +712,10 @@ async fn processes_endpoint_stop_managed_process_stop_plugin_host_and_rbac() {
     );
     assert_eq!(
         stop_proc_body,
-        json!({ "stopped": true, "plugin_id": "proc-alpha", "process_id": "proc-shared" })
+        json!({ "stopped": true, "plugin_id": "proc-alpha", "process_id": "proc-inprocess" })
     );
 
-    // Verify proc-shared is cleared from GET /v1/processes while host remains alive.
+    // Verify proc-inprocess is cleared from GET /v1/processes while host & sessions remain alive.
     let (_, after_proc_stop) = h
         .req("GET", "/v1/processes", Some(MASTER_TOKEN), None)
         .await;
@@ -731,7 +731,7 @@ async fn processes_endpoint_stop_managed_process_stop_plugin_host_and_rbac() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["process_id"] == "proc-shared")
+            .any(|p| p["process_id"] == "proc-inprocess")
     );
     assert_eq!(after_proc_stop["total_agent_processes"], 4);
 
@@ -843,6 +843,197 @@ async fn processes_endpoint_stop_managed_process_stop_plugin_host_and_rbac() {
         .unwrap();
     assert_eq!(alpha_revived["running"], true);
     assert!(alpha_revived["host_pid"].as_u64().unwrap() > 0);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_process_stop_and_crash_close_sessions_and_allow_auto_resume() {
+    let h = ProcessTestHarness::new();
+    h.import_plugin(
+        "shared-plugin",
+        true,
+        json!({
+            "reportProcesses": true,
+            "sharedOnly": true
+        }),
+    )
+    .await;
+
+    // a) Two sessions mounted on shared managed process "shared:default".
+    let (s1, _) = h.create_session("shared-plugin", None).await;
+    let (s2, _) = h.create_session("shared-plugin", None).await;
+    h.wait_session_until(&s1, "s1 idle", |d| d["record"]["state"] == "idle")
+        .await;
+    h.wait_session_until(&s2, "s2 idle", |d| d["record"]["state"] == "idle")
+        .await;
+
+    let (status, procs_before) = h
+        .req("GET", "/v1/processes", Some(MASTER_TOKEN), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(procs_before["total_host_processes"], 1);
+    assert_eq!(procs_before["total_agent_processes"], 1);
+    let shared_proc = &procs_before["plugins"][0]["processes"][0];
+    assert_eq!(shared_proc["process_id"], "shared:default");
+    assert_eq!(shared_proc["kind"], "shared");
+    let mounted: HashSet<String> = shared_proc["session_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(mounted, HashSet::from([s1.clone(), s2.clone()]));
+
+    // b) Stop "shared:default" via POST /v1/plugins/{id}/processes/stop.
+    let (stop_status, stop_body) = h
+        .req(
+            "POST",
+            "/v1/plugins/shared-plugin/processes/stop",
+            Some(MASTER_TOKEN),
+            Some(json!({ "process_id": "shared:default" })),
+        )
+        .await;
+    assert_eq!(
+        stop_status,
+        StatusCode::OK,
+        "stop shared failed: {stop_body}"
+    );
+    assert_eq!(
+        stop_body,
+        json!({
+            "stopped": true,
+            "plugin_id": "shared-plugin",
+            "process_id": "shared:default"
+        })
+    );
+
+    // c) Immediately assert BOTH s1 and s2 are deterministically stopped (never stuck in idle)
+    //    and GET /v1/processes reports processes == [].
+    let (_, s1_after_stop) = h
+        .req(
+            "GET",
+            &format!("/v1/sessions/{s1}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+    let (_, s2_after_stop) = h
+        .req(
+            "GET",
+            &format!("/v1/sessions/{s2}"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(s1_after_stop["record"]["state"], "stopped");
+    assert_eq!(s2_after_stop["record"]["state"], "stopped");
+
+    let (_, procs_after_stop) = h
+        .req("GET", "/v1/processes", Some(MASTER_TOKEN), None)
+        .await;
+    assert_eq!(procs_after_stop["total_host_processes"], 1);
+    assert_eq!(procs_after_stop["total_agent_processes"], 0);
+    assert_eq!(
+        procs_after_stop["plugins"][0]["processes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // d) Immediately send POST /v1/sessions/{s1}/prompts WITHOUT calling /resume -> 202 & resume_count == 1.
+    let (p1_status, p1_body) = h
+        .req(
+            "POST",
+            &format!("/v1/sessions/{s1}/prompts"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "text": "after shared stop" })),
+        )
+        .await;
+    assert_eq!(
+        p1_status,
+        StatusCode::ACCEPTED,
+        "auto-resume failed: {p1_body}"
+    );
+    let after_p1 = h
+        .wait_session_until(&s1, "s1 resumed turn done", |d| {
+            d["record"]["state"] == "idle"
+                && d["record"]["resume_count"] == 1
+                && d["snapshot"]["assistant_text_preview"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("echo: after shared stop"))
+        })
+        .await;
+    assert_eq!(after_p1["record"]["resume_count"], 1);
+
+    // e) Simulated unexpected CLI crash (process-exit:shared:default with error: Some("simulated crash"))
+    //    transitions s1 cleanly out of active into "error" with TurnFailed emitted.
+    let (crash_status, crash_body) = h
+        .req(
+            "POST",
+            &format!("/v1/sessions/{s1}/prompts"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "text": "SIMULATE_PROC_EXIT" })),
+        )
+        .await;
+    assert_eq!(
+        crash_status,
+        StatusCode::ACCEPTED,
+        "crash trigger failed: {crash_body}"
+    );
+    let crashed = h
+        .wait_session_until(&s1, "s1 errored after process-exit", |d| {
+            d["record"]["state"] == "error"
+        })
+        .await;
+    assert!(
+        crashed["record"]["last_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("simulated crash")
+    );
+    let (_, crash_events) = h
+        .req(
+            "GET",
+            &format!("/v1/sessions/{s1}/events"),
+            Some(MASTER_TOKEN),
+            None,
+        )
+        .await;
+    assert!(
+        crash_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["type"] == "turn.failed")
+    );
+
+    // f) Subsequent POST /v1/sessions/{s1}/prompts transparently auto-resumes from "error" state!
+    let (rec_status, rec_body) = h
+        .req(
+            "POST",
+            &format!("/v1/sessions/{s1}/prompts"),
+            Some(MASTER_TOKEN),
+            Some(json!({ "text": "recovered from crash" })),
+        )
+        .await;
+    assert_eq!(
+        rec_status,
+        StatusCode::ACCEPTED,
+        "auto-resume from error failed: {rec_body}"
+    );
+    let recovered = h
+        .wait_session_until(&s1, "s1 recovered turn done", |d| {
+            d["record"]["state"] == "idle"
+                && d["record"]["resume_count"] == 2
+                && d["snapshot"]["assistant_text_preview"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("echo: recovered from crash"))
+        })
+        .await;
+    assert_eq!(recovered["record"]["resume_count"], 2);
+    assert!(recovered["record"]["last_error"].is_null());
 
     h.shutdown().await;
 }

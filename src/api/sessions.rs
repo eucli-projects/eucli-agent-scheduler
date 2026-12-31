@@ -191,7 +191,7 @@ pub(super) async fn send_prompt_handler(
     body: Result<Json<SendPromptRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PromptEnqueueResult>), ApiError> {
     let record = authorize_session(&state, &caller, &id)?;
-    if record.state == SessionState::Stopped {
+    if matches!(record.state, SessionState::Stopped | SessionState::Error) {
         require_plugin_allowed(&caller, &record.plugin_id)?;
     }
     let req = parse_json(body)?;

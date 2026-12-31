@@ -200,6 +200,28 @@ impl PluginHost {
         RunningProcessesReport::from_groups(groups)
     }
 
+    /// Returns the deduplicated session IDs currently reported as attached to `(plugin_id, process_id)`.
+    pub fn managed_process_session_ids(&self, plugin_id: &str, process_id: &str) -> Vec<String> {
+        let entries = self.inner.entries.read().unwrap();
+        let Some(entry) = entries.get(plugin_id) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut session_ids = Vec::new();
+        for handle in entry.alive_handles() {
+            for proc in handle.reported_processes() {
+                if proc.process_id == process_id {
+                    for sid in proc.session_ids {
+                        if seen.insert(sid.clone()) {
+                            session_ids.push(sid);
+                        }
+                    }
+                }
+            }
+        }
+        session_ids
+    }
+
     /// Stops all running adapter host processes for `plugin_id` without disabling the plugin.
     pub async fn stop_plugin_host(&self, plugin_id: &str) -> HostResult<()> {
         let _lock = self.lock_for_op(plugin_id).await?;

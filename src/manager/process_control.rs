@@ -1,7 +1,11 @@
+use std::time::Duration;
+
 use crate::plugin::process_registry::RunningProcessesReport;
 use crate::session::SessionHandle;
 
 use super::{ManagerError, SessionManager};
+
+const UNSOLICITED_SESSION_CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 impl SessionManager {
     /// Lists all running plugin adapter host processes and their plugin-reported
@@ -64,7 +68,9 @@ impl SessionManager {
         Ok(closed_session_ids)
     }
 
-    /// Stops a specific plugin-managed agent subprocess via the running plugin adapter host.
+    /// Stops a specific plugin-managed agent subprocess via the running plugin adapter host,
+    /// then waits for affected active sessions to transition cleanly to `Stopped` (falling
+    /// back to explicit handle stop for older plugins that do not push unsolicited `session_closed`).
     pub async fn stop_managed_process(
         &self,
         plugin_id: &str,
@@ -76,9 +82,52 @@ impl SessionManager {
                 "process_id must not be empty".to_string(),
             ));
         }
-        Ok(self
+        let affected_session_ids = self
+            .plugin_host
+            .managed_process_session_ids(plugin_id, trimmed);
+        let stopped = self
             .plugin_host
             .stop_managed_process(plugin_id, trimmed, "stopped by operator")
-            .await?)
+            .await?;
+        if stopped && !affected_session_ids.is_empty() {
+            self.wait_or_stop_affected_sessions(&affected_session_ids)
+                .await?;
+        }
+        Ok(stopped)
+    }
+
+    async fn wait_or_stop_affected_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> Result<(), ManagerError> {
+        let handles: Vec<SessionHandle> = {
+            let mut guard = self.lock_active()?;
+            guard.retain(|_, entry| !entry.handle.is_finished());
+            session_ids
+                .iter()
+                .filter_map(|sid| guard.get(sid).map(|entry| entry.handle.clone()))
+                .collect()
+        };
+
+        let tasks: Vec<_> = handles
+            .into_iter()
+            .map(|handle| {
+                tokio::spawn(async move {
+                    if tokio::time::timeout(UNSOLICITED_SESSION_CLOSE_GRACE, handle.wait_finished())
+                        .await
+                        .is_err()
+                    {
+                        let _ = handle.stop("underlying process stopped").await;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        let mut guard = self.lock_active()?;
+        guard.retain(|_, entry| !entry.handle.is_finished());
+        Ok(())
     }
 }
