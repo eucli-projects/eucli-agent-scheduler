@@ -30,6 +30,7 @@ pub const DEFAULT_CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 const STDERR_RING_CAPACITY: usize = 64;
 const MAX_STDERR_LINE_BYTES: usize = 1024;
+const STDOUT_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
 
 type ProcResult<T> = Result<T, PluginProcessError>;
 
@@ -735,6 +736,7 @@ fn spawn_tasks(
         child.stdout.take().unwrap(),
         child.stderr.take().unwrap(),
     );
+    let (stdout_done_tx, mut stdout_done_rx) = oneshot::channel::<()>();
     let (ie, iw, ir) = (Arc::clone(&inner), Arc::clone(&inner), Arc::clone(&inner));
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
@@ -772,10 +774,12 @@ fn spawn_tasks(
                 Err(e) => {
                     ir.mark_dead(format!("invalid plugin NDJSON frame: {e}"));
                     ir.trigger_kill();
+                    let _ = stdout_done_tx.send(());
                     return;
                 }
             }
         }
+        let _ = stdout_done_tx.send(());
         ir.mark_dead("plugin stdout closed".into());
     });
     tokio::spawn(async move {
@@ -783,6 +787,9 @@ fn spawn_tasks(
             res = child.wait() => res,
             _ = &mut kill_rx => { let _ = child.kill().await; child.wait().await }
         };
+        // Wait briefly for the stdout reader to drain any final frames (e.g. `stopped`)
+        // buffered in the pipe before marking the process dead and recording `clean_stop`.
+        let _ = tokio::time::timeout(STDOUT_DRAIN_AFTER_EXIT_TIMEOUT, &mut stdout_done_rx).await;
         let exit_code = status.as_ref().ok().and_then(|s| s.code());
         let clean_stop = inner.graceful_stop_ack.load(Ordering::SeqCst);
         let reason = status.map_or_else(
@@ -828,6 +835,9 @@ fn dispatch_msg(inner: &ProcessInner, msg: PluginMessage) {
     if let Some(id) = rpc_id
         && let Some(tx) = s.pending_rpcs.remove(id)
     {
+        if matches!(&msg, P::Stopped { .. }) {
+            inner.graceful_stop_ack.store(true, Ordering::SeqCst);
+        }
         let _ = tx.send(msg);
         return;
     }
