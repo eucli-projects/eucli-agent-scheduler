@@ -68,6 +68,28 @@ pub enum SessionOpenMode {
     Resume,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireManagedProcessKind {
+    Shared,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireManagedProcess {
+    pub process_id: String,
+    pub kind: WireManagedProcessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+    pub started_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -273,6 +295,11 @@ pub enum HostMessage {
     Stop {
         request_id: String,
     },
+    ProcessStop {
+        request_id: String,
+        process_id: String,
+        reason: String,
+    },
     SessionOptions {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +409,17 @@ pub enum PluginMessage {
     },
     Stopped {
         request_id: String,
+    },
+    ProcessesUpdated {
+        #[serde(default)]
+        processes: Vec<WireManagedProcess>,
+    },
+    ProcessStopped {
+        request_id: String,
+        process_id: String,
+        stopped: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SessionOptionsResult {
         request_id: String,
@@ -560,6 +598,7 @@ mod tests {
             json!({"protocolVersion":1,"type":"hello","requestId":"r1","pluginId":"generic-acp","hostVersion":"0.2.0","dataDirectory":"/data/rt","pluginConfig":{"cmd":"claude"}}),
             json!({"protocolVersion":1,"type":"ping","sequence":7}),
             json!({"protocolVersion":1,"type":"stop","requestId":"r2"}),
+            json!({"protocolVersion":1,"type":"process_stop","requestId":"r2b","processId":"proc-1","reason":"stopped by operator"}),
             json!({"protocolVersion":1,"type":"session_options","requestId":"r3","cwd":"/repo","pluginConfig":{"p":"dev"}}),
             json!({"protocolVersion":1,"type":"session_open","requestId":"r4","sessionId":"s1","mode":"resume","externalSessionId":"ext-9","cwd":"/repo","options":{"model":"gpt-5"},"env":{"RUST_LOG":"info"},"permissionPolicy":"manual","pluginConfig":{}}),
             json!({"protocolVersion":1,"type":"session_update","requestId":"r4b","sessionId":"s1","options":{"model":"gpt-5-mini"},"permissionPolicy":"auto_approve"}),
@@ -600,6 +639,9 @@ mod tests {
             json!({"protocolVersion":1,"type":"ready","requestId":"r1","pluginId":"generic-acp","capabilities":{"resume":true,"steering":true},"options":[opt]}),
             json!({"protocolVersion":1,"type":"pong","sequence":7}),
             json!({"protocolVersion":1,"type":"stopped","requestId":"r2"}),
+            json!({"protocolVersion":1,"type":"processes_updated","processes":[{"processId":"proc-shared","kind":"shared","pid":4242,"command":"claude-code --acp","cwd":"/repo","sessionIds":["s1","s2"],"startedAt":"2026-12-31T00:00:00Z"},{"processId":"proc-sess","kind":"session","command":"codex","startedAt":"2026-12-31T00:01:00Z"}]}),
+            json!({"protocolVersion":1,"type":"process_stopped","requestId":"r2b","processId":"proc-shared","stopped":true}),
+            json!({"protocolVersion":1,"type":"process_stopped","requestId":"r2c","processId":"proc-missing","stopped":false,"error":"not found"}),
             json!({"protocolVersion":1,"type":"session_options_result","requestId":"r3","options":[opt]}),
             json!({"protocolVersion":1,"type":"session_opened","requestId":"r4","sessionId":"s1","externalSessionId":"ext-9","appliedOptions":{"model":"gpt-5"},"options":[opt]}),
             json!({"protocolVersion":1,"type":"session_updated","requestId":"r4b","sessionId":"s1","appliedOptions":{"model":"gpt-5-mini"},"options":[opt]}),

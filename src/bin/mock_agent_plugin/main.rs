@@ -1,3 +1,5 @@
+mod processes;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -13,6 +15,10 @@ use eucli_agent_scheduler::plugin::protocol::{
     SessionOpenMode, WireContentBlock, WireElicitationField, WireEventBody, WireOptionDescriptor,
     WirePermissionOption, WireUsage, decode_host_line, encode_plugin_line,
 };
+use processes::{
+    ManagedMockProcess, handle_process_stop, maybe_register_session_process,
+    maybe_report_initial_processes, remove_session_process, simulate_managed_process_exit,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -21,29 +27,30 @@ const MIGRATION_MARKER: &str = ".mock-migrated";
 const SLOW_STEER_TICKS: usize = 20;
 const SLOW_STEER_TICK_MS: u64 = 100;
 
-type OutTx = mpsc::UnboundedSender<PluginMessage>;
-type SharedState = Arc<Mutex<MockState>>;
+pub(crate) type OutTx = mpsc::UnboundedSender<PluginMessage>;
+pub(crate) type SharedState = Arc<Mutex<MockState>>;
 type PermReply = (bool, Option<String>, Option<String>);
 type ElicReply = (String, BTreeMap<String, Value>);
 
-struct ActiveTurn {
+pub(crate) struct ActiveTurn {
     turn: u64,
-    cancel_tx: watch::Sender<bool>,
+    pub(crate) cancel_tx: watch::Sender<bool>,
     steer_tx: mpsc::UnboundedSender<(String, Vec<WireContentBlock>)>,
 }
 
-struct MockSession {
+pub(crate) struct MockSession {
     external_session_id: String,
     applied_options: BTreeMap<String, Value>,
     turn_counter: u64,
-    active_turn: Option<ActiveTurn>,
+    pub(crate) active_turn: Option<ActiveTurn>,
 }
 
 #[derive(Default)]
-struct MockState {
+pub(crate) struct MockState {
     capabilities: PluginCapabilities,
     plugin_config: BTreeMap<String, Value>,
-    sessions: HashMap<String, MockSession>,
+    pub(crate) sessions: HashMap<String, MockSession>,
+    managed_processes: BTreeMap<String, ManagedMockProcess>,
     perm_waiters: HashMap<String, oneshot::Sender<PermReply>>,
     elic_waiters: HashMap<String, oneshot::Sender<ElicReply>>,
 }
@@ -73,6 +80,11 @@ impl MockState {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--sleep-worker") {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        return ExitCode::SUCCESS;
+    }
     if let Some(dir) = args.iter().enumerate().find_map(|(i, a)| {
         a.strip_prefix("--data-migration=").or_else(|| {
             (a == "--data-migration")
@@ -186,6 +198,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                 capabilities,
                 options,
             });
+            maybe_report_initial_processes(&mut g, out);
         }
         H::Ping { sequence } => {
             if !state
@@ -206,8 +219,16 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                     let _ = a.cancel_tx.send(true);
                 }
             }
+            g.managed_processes.clear();
             let _ = out.send(P::Stopped { request_id });
             return true;
+        }
+        H::ProcessStop {
+            request_id,
+            process_id,
+            ..
+        } => {
+            handle_process_stop(request_id, process_id, state, out);
         }
         H::SessionOptions {
             request_id,
@@ -226,6 +247,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
             session_id,
             mode,
             external_session_id,
+            cwd,
             options,
             ..
         } => {
@@ -265,6 +287,7 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
                             active_turn: None,
                         },
                     );
+                    maybe_register_session_process(&mut g, &session_id, &cwd, out);
                     P::SessionOpened {
                         request_id,
                         session_id,
@@ -335,11 +358,13 @@ async fn handle_host_msg(msg: HostMessage, state: &SharedState, out: &OutTx) -> 
             session_id,
             ..
         } => {
-            if let Some(mut s) = state.lock().unwrap().sessions.remove(&session_id)
+            let mut g = state.lock().unwrap();
+            if let Some(mut s) = g.sessions.remove(&session_id)
                 && let Some(a) = s.active_turn.take()
             {
                 let _ = a.cancel_tx.send(true);
             }
+            remove_session_process(&mut g, &session_id, out);
             let _ = out.send(P::SessionClosed {
                 request_id,
                 session_id,
@@ -522,6 +547,10 @@ impl TurnCtx {
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(), ()> {
         let (text, img_cnt, img_mimes, img_bytes, res_uris) = summarize_blocks(blocks);
+        if text.contains("SIMULATE_PROC_EXIT") {
+            simulate_managed_process_exit(&self.state, &self.sid, &self.out);
+            return Ok(());
+        }
         if text.contains("CRASH") {
             std::process::exit(42);
         }

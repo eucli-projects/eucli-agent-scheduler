@@ -185,6 +185,11 @@ async fn run_plugin_session(
                         rt.sig(DriverSignal::Exited { reason: reason.clone(), is_error: true });
                         return Err(DriverError::Io(reason));
                     }
+                    Some(PluginMessage::SessionClosed {
+                        request_id, error, ..
+                    }) => {
+                        return rt.handle_unsolicited_session_closed(request_id, error);
+                    }
                     Some(m) => rt.handle_plugin_msg(m),
                 },
                 Some(completed) = pending_updates.next(), if !pending_updates.is_empty() => {
@@ -225,6 +230,40 @@ impl SessionRuntime {
             None,
         );
         self.sig(DriverSignal::TurnCompleted { turn });
+    }
+
+    fn handle_unsolicited_session_closed(
+        &mut self,
+        request_id: String,
+        error: Option<String>,
+    ) -> DriverResult<()> {
+        for (req_id, _) in self.pending_perms.drain() {
+            let _ = self
+                .signals
+                .send(DriverSignal::PermissionResolved { request_id: req_id });
+        }
+        for (req_id, _) in self.pending_elics.drain() {
+            let _ = self
+                .signals
+                .send(DriverSignal::ElicitationResolved { request_id: req_id });
+        }
+        let (reason, is_error) = match error {
+            Some(err) => (err, true),
+            None => (format!("underlying process stopped ({request_id})"), false),
+        };
+        if let Some(turn) = self.active_turn.take() {
+            self.active_prompt_req_id = None;
+            self.emit_turn_failed(turn, reason.clone());
+        }
+        self.sig(DriverSignal::Exited {
+            reason: reason.clone(),
+            is_error,
+        });
+        if is_error {
+            Err(DriverError::Io(reason))
+        } else {
+            Ok(())
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {

@@ -538,7 +538,7 @@ mod tests {
                 ("effort".to_string(), json!("high")),
             ]),
             permission_policy: PermissionPolicy::Manual,
-            idle_ttl_secs: 1800,
+            idle_ttl_secs: 0,
             owner_key_id: None,
         }
     }

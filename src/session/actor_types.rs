@@ -3,17 +3,58 @@ use std::future::Future;
 use std::pin::Pin;
 
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
-use crate::driver::{DriverContentBlock, DriverError, DriverSessionUpdateOutcome};
-use crate::event::{PermissionPolicy, SteerOutcome, StoredContentBlock};
+use crate::driver::{
+    DriverContentBlock, DriverError, DriverSessionUpdateOutcome, PermissionDecision,
+};
+use crate::event::{
+    ElicitationSubmission, Event, PermissionPolicy, SteerOutcome, StoredContentBlock,
+};
 
-use super::{SessionDetail, SessionError, SteerResult};
+use super::{PromptEnqueueResult, SessionDetail, SessionError, SteerResult};
 
+pub(super) type DriverRpcReply<T> =
+    oneshot::Sender<Result<oneshot::Receiver<Result<T, DriverError>>, SessionError>>;
 pub(super) type SteerDriverOutcome = (SteerOutcome, Option<String>);
 pub(super) type UpdateDriverOutcome = DriverSessionUpdateOutcome;
 pub(super) type PendingSteerFuture = Pin<Box<dyn Future<Output = CompletedSteer> + Send>>;
 pub(super) type PendingUpdateFuture = Pin<Box<dyn Future<Output = CompletedUpdate> + Send>>;
+
+pub(super) enum ActorLifecycle {
+    Starting {
+        resume: bool,
+    },
+    Active,
+    Stopping {
+        reason: String,
+        closing_replies: Vec<oneshot::Sender<Result<(), SessionError>>>,
+    },
+    Terminated,
+}
+
+pub(super) enum ActorCommand {
+    GetDetail(oneshot::Sender<SessionDetail>),
+    Prompt(
+        ContentBlocks,
+        bool,
+        oneshot::Sender<Result<PromptEnqueueResult, SessionError>>,
+    ),
+    Steer(
+        ContentBlocks,
+        oneshot::Sender<Result<SteerResult, SessionError>>,
+    ),
+    UpdateSession {
+        options: BTreeMap<String, Value>,
+        permission_policy: Option<PermissionPolicy>,
+        reply: oneshot::Sender<Result<SessionDetail, SessionError>>,
+    },
+    Cancel(oneshot::Sender<Result<(), SessionError>>),
+    AnswerPermission(String, PermissionDecision, DriverRpcReply<()>),
+    AnswerElicitation(String, ElicitationSubmission, DriverRpcReply<()>),
+    Stop(String, oneshot::Sender<Result<(), SessionError>>),
+    Subscribe(oneshot::Sender<broadcast::Receiver<Event>>),
+}
 
 #[derive(Debug)]
 pub(super) struct ContentBlocks {

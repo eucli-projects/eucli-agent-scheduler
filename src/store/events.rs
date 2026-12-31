@@ -161,7 +161,7 @@ mod tests {
                 state: SessionState::Idle,
                 options: BTreeMap::new(),
                 permission_policy: PermissionPolicy::Manual,
-                idle_ttl_secs: 1800,
+                idle_ttl_secs: 0,
                 owner_key_id: None,
             })
             .unwrap();

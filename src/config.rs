@@ -4,6 +4,7 @@ use std::str::FromStr;
 use url::{Host, Url};
 
 pub const DEFAULT_PORT: u16 = 9380;
+pub const DEFAULT_IDLE_TTL_SECS: u64 = 0;
 pub const DEFAULT_ELICITATION_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_PLUGIN_HEARTBEAT_INTERVAL_SECS: u64 = 15;
@@ -71,7 +72,7 @@ impl Default for ServerConfig {
             data_dir: default_data_dir(),
             instance_suffix: None,
             api_key: None,
-            default_idle_ttl_secs: 1800,
+            default_idle_ttl_secs: DEFAULT_IDLE_TTL_SECS,
             default_permission_timeout_secs: 300,
             default_elicitation_timeout_secs: DEFAULT_ELICITATION_TIMEOUT_SECS,
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
@@ -111,6 +112,19 @@ where
 {
     keys.iter()
         .find_map(|key| get_env(key).filter(|v| !v.trim().is_empty()))
+}
+
+fn parse_non_negative<T, F>(get_env: &F, key: &str, default: T) -> Result<T, String>
+where
+    T: FromStr,
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = non_empty_env(get_env, &[key]) else {
+        return Ok(default);
+    };
+    raw.trim()
+        .parse()
+        .map_err(|_| format!("invalid {key} '{raw}': expected non-negative integer"))
 }
 
 fn parse_positive<T, F>(get_env: &F, key: &str, default: T) -> Result<T, String>
@@ -222,8 +236,11 @@ where
     let api_key =
         non_empty_env(&get_env, &["EUCLI_AGENT_SCHEDULER_API_KEY"]).map(|v| v.trim().to_string());
 
-    let default_idle_ttl_secs: u64 =
-        parse_positive(&get_env, "EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", 1800)?;
+    let default_idle_ttl_secs: u64 = parse_non_negative(
+        &get_env,
+        "EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS",
+        DEFAULT_IDLE_TTL_SECS,
+    )?;
     let default_permission_timeout_secs: u64 = parse_positive(
         &get_env,
         "EUCLI_AGENT_SCHEDULER_PERMISSION_TIMEOUT_SECS",
@@ -305,7 +322,13 @@ mod tests {
         assert_eq!(cfg.port_override, None);
         assert_eq!(cfg.data_dir, dir.path().join("data"));
         assert_eq!(cfg.instance_suffix, None);
+        assert_eq!(cfg.default_idle_ttl_secs, 0);
+        assert_eq!(ServerConfig::default().default_idle_ttl_secs, 0);
         assert_eq!(cfg.default_elicitation_timeout_secs, 300);
+
+        let explicit_zero =
+            load_with(&[("EUCLI_AGENT_SCHEDULER_IDLE_TTL_SECS", "0")], &exe).unwrap();
+        assert_eq!(explicit_zero.default_idle_ttl_secs, 0);
         assert_eq!(cfg.max_attachment_bytes, 10 * 1024 * 1024);
         assert_eq!(
             cfg.plugin_store_index_url.as_deref(),

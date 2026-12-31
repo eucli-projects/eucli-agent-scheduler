@@ -25,7 +25,7 @@ use crate::plugin::process::{
 use crate::plugin::protocol::WireOptionDescriptor;
 
 const FALLBACK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-type HostResult<T> = Result<T, PluginHostError>;
+pub(super) type HostResult<T> = Result<T, PluginHostError>;
 type ResolvedProcess = (
     Arc<PluginProcessHandle>,
     PluginManifest,
@@ -116,9 +116,9 @@ struct LoadedAsset {
 }
 
 #[derive(Default)]
-struct PluginEntry {
-    id: String,
-    name: String,
+pub(super) struct PluginEntry {
+    pub(super) id: String,
+    pub(super) name: String,
     description: String,
     version: String,
     enabled: bool,
@@ -137,18 +137,24 @@ struct PluginEntry {
 }
 
 impl PluginEntry {
-    fn summary(&self) -> PluginSummary {
-        let active = self
+    pub(super) fn alive_handles(&self) -> Vec<Arc<PluginProcessHandle>> {
+        let mut handles: Vec<Arc<PluginProcessHandle>> = self
             .resident_process
-            .as_ref()
+            .iter()
             .filter(|h| h.is_alive())
             .cloned()
-            .or_else(|| {
-                self.ephemeral_processes
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .find(|h| h.is_alive())
-            });
+            .collect();
+        handles.extend(
+            self.ephemeral_processes
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|h| h.is_alive()),
+        );
+        handles
+    }
+
+    fn summary(&self) -> PluginSummary {
+        let active = self.alive_handles().into_iter().next();
         let (running, pid) = active.map_or((false, None), |h| (true, h.pid()));
         let capabilities = self
             .live_capabilities
@@ -201,7 +207,7 @@ impl PluginEntry {
             })
     }
 
-    fn take_handles(&mut self) -> (Vec<Arc<PluginProcessHandle>>, Duration) {
+    pub(super) fn take_handles(&mut self) -> (Vec<Arc<PluginProcessHandle>>, Duration) {
         let mut list: Vec<_> = self.resident_process.take().into_iter().collect();
         list.extend(
             self.ephemeral_processes
@@ -228,12 +234,12 @@ impl PluginEntry {
     }
 }
 
-struct HostInner {
+pub(super) struct HostInner {
     data_dir: PathBuf,
     host_version: String,
     heartbeat_interval: Duration,
     heartbeat_timeout: Duration,
-    entries: RwLock<HashMap<String, PluginEntry>>,
+    pub(super) entries: RwLock<HashMap<String, PluginEntry>>,
     maintenance_locks: RwLock<HashSet<String>>,
 }
 
@@ -256,7 +262,7 @@ impl Drop for PluginMaintenanceGuard {
 
 #[derive(Clone)]
 pub struct PluginHost {
-    inner: Arc<HostInner>,
+    pub(super) inner: Arc<HostInner>,
 }
 
 impl PluginHost {
@@ -605,14 +611,14 @@ impl PluginHost {
         }
     }
 
-    async fn lock_for_op(&self, id: &str) -> HostResult<OwnedMutexGuard<()>> {
+    pub(super) async fn lock_for_op(&self, id: &str) -> HostResult<OwnedMutexGuard<()>> {
         self.check_maintenance(id)?;
         let guard = self.op_lock(id)?.lock_owned().await;
         self.check_maintenance(id)?;
         Ok(guard)
     }
 
-    fn check_maintenance(&self, id: &str) -> HostResult<()> {
+    pub(super) fn check_maintenance(&self, id: &str) -> HostResult<()> {
         if self.inner.maintenance_locks.read().unwrap().contains(id) {
             return Err(PluginHostError::UnderMaintenance(id.into()));
         }

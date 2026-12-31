@@ -1,6 +1,7 @@
 mod cors;
 mod keys;
 mod plugins;
+mod processes;
 mod sessions;
 mod workflows;
 
@@ -199,6 +200,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(keys::get_key_handler).delete(keys::delete_key_handler),
         )
         .route("/plugins", get(plugins::list_plugins_handler))
+        .route("/processes", get(processes::list_processes_handler))
         .merge(import_route)
         .route(
             "/plugins/{id}",
@@ -208,6 +210,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/plugins/{id}/disable",
             put(plugins::disable_plugin_handler),
+        )
+        .route("/plugins/{id}/stop", post(processes::stop_plugin_handler))
+        .route(
+            "/plugins/{id}/processes/stop",
+            post(processes::stop_managed_process_handler),
         )
         .route("/plugins/{id}/config", put(plugins::update_config_handler))
         .route(
