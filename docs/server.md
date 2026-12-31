@@ -30,7 +30,7 @@
   - `POST /v1/keys`、`GET /v1/keys`、`GET /v1/keys/{id}`、`DELETE /v1/keys/{id}`（吊销）
 - **插件、进程监控与静态商店**（写操作需 `manage_plugins` 或主密钥）：
   - `GET /v1/plugins`、`GET /v1/plugins/{id}`（支持 `?probe_options=true&cwd=...`；`PluginSummary` 在插件声明时同步透出 `config_schema` 与 `default_config`）
-  - `GET /v1/processes`（返回两层运行中插件宿主进程与插件上报受管 Agent 进程清单、实时 OS 内存占用与去重汇总）
+  - `GET /v1/processes`（返回两层运行中插件宿主进程与插件上报受管 Agent 进程清单、按进程子树聚合的实时 OS 内存占用、可选 `child_process_count` 后代进程计数与跨进程去重汇总；插件宿主内存自动排除已上报受管 Agent 子树，避免重复统计）
   - `PUT /v1/plugins/{id}/enable`、`PUT /v1/plugins/{id}/disable`、`PUT /v1/plugins/{id}/config`
   - `POST /v1/plugins/{id}/stop`（优雅关闭该插件下活跃会话并停止插件宿主进程，保持 `enabled: true` 供下次按需拉起）、`POST /v1/plugins/{id}/processes/stop`（向运行中插件宿主下发定点停进程指令）
   - `POST /v1/plugins/import`（原始 ZIP 或 Base64）、`POST /v1/plugins/{id}/install`、`POST /v1/plugins/{id}/update`、`POST /v1/plugins/{id}/cancel`、`GET /v1/plugins/{id}/install-state`、`DELETE /v1/plugins/{id}`

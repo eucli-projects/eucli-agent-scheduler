@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::plugin::host::{HostResult, PluginEntry, PluginHost, PluginHostError};
-use crate::plugin::process_metrics::query_process_memory_bytes;
+use crate::plugin::process_metrics::ProcessTableSnapshot;
 use crate::plugin::protocol::{WireManagedProcess, WireManagedProcessKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub struct ManagedProcessSummary {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_process_count: Option<usize>,
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -146,58 +148,111 @@ fn collect_raw_snapshot(entry: &PluginEntry) -> Option<RawPluginProcessSnapshot>
     })
 }
 
-fn probe_cached_memory(cache: &mut HashMap<u32, Option<u64>>, pid: Option<u32>) -> Option<u64> {
-    let pid = pid?;
-    *cache
-        .entry(pid)
-        .or_insert_with(|| query_process_memory_bytes(pid))
+fn build_plugin_process_group(
+    snap: RawPluginProcessSnapshot,
+    table: &ProcessTableSnapshot,
+    managed_root_pids: &HashSet<u32>,
+    all_host_pids: &HashSet<u32>,
+    mem_cache: &mut HashMap<u32, Option<u64>>,
+    all_counted_pids: &mut HashSet<u32>,
+) -> PluginProcessGroup {
+    let mut host_excludes = managed_root_pids.clone();
+    for &other_host in all_host_pids {
+        if Some(other_host) != snap.host_pid {
+            host_excludes.insert(other_host);
+        }
+    }
+    let host_memory_bytes = snap.host_pid.and_then(|pid| {
+        let sub = table.measure_subtree(pid, &host_excludes, mem_cache);
+        all_counted_pids.extend(sub.counted_pids);
+        sub.memory_bytes
+    });
+
+    let processes = snap
+        .reported
+        .into_iter()
+        .map(|proc| {
+            let (memory_bytes, child_process_count) = match proc.pid {
+                Some(pid) => {
+                    let mut excludes = managed_root_pids.clone();
+                    excludes.remove(&pid);
+                    let sub = table.measure_subtree(pid, &excludes, mem_cache);
+                    all_counted_pids.extend(sub.counted_pids);
+                    let children = sub.memory_bytes.map(|_| sub.child_process_count);
+                    (sub.memory_bytes, children)
+                }
+                None => (None, None),
+            };
+            ManagedProcessSummary {
+                process_id: proc.process_id,
+                kind: proc.kind,
+                pid: proc.pid,
+                memory_bytes,
+                child_process_count,
+                command: proc.command,
+                cwd: proc.cwd,
+                session_ids: proc.session_ids,
+                started_at: proc.started_at,
+            }
+        })
+        .collect();
+
+    PluginProcessGroup {
+        plugin_id: snap.plugin_id,
+        plugin_name: snap.plugin_name,
+        running: snap.running,
+        host_pid: snap.host_pid,
+        host_memory_bytes,
+        host_started_at: snap.host_started_at,
+        processes,
+    }
+}
+
+fn sum_counted_pid_memory(
+    counted_pids: &HashSet<u32>,
+    mem_cache: &HashMap<u32, Option<u64>>,
+) -> u64 {
+    counted_pids
+        .iter()
+        .filter_map(|pid| mem_cache.get(pid).copied().flatten())
+        .fold(0u64, u64::saturating_add)
 }
 
 impl PluginHost {
     /// Lists all running plugin adapter hosts and their plugin-reported managed agent processes,
-    /// enriched with live OS memory usage and PID-deduplicated totals.
+    /// enriched with live OS subtree memory usage and PID-deduplicated totals.
     pub fn list_running_processes(&self) -> RunningProcessesReport {
         let snapshots: Vec<RawPluginProcessSnapshot> = {
             let entries = self.inner.entries.read().unwrap();
             entries.values().filter_map(collect_raw_snapshot).collect()
         };
 
+        let table = ProcessTableSnapshot::capture();
+        let managed_root_pids: HashSet<u32> = snapshots
+            .iter()
+            .flat_map(|snap| snap.reported.iter().filter_map(|p| p.pid))
+            .collect();
+        let all_host_pids: HashSet<u32> = snapshots.iter().filter_map(|s| s.host_pid).collect();
+
         let mut mem_cache: HashMap<u32, Option<u64>> = HashMap::new();
+        let mut all_counted_pids: HashSet<u32> = HashSet::new();
         let groups: Vec<PluginProcessGroup> = snapshots
             .into_iter()
             .map(|snap| {
-                let host_memory_bytes = probe_cached_memory(&mut mem_cache, snap.host_pid);
-                let processes = snap
-                    .reported
-                    .into_iter()
-                    .map(|proc| {
-                        let memory_bytes = probe_cached_memory(&mut mem_cache, proc.pid);
-                        ManagedProcessSummary {
-                            process_id: proc.process_id,
-                            kind: proc.kind,
-                            pid: proc.pid,
-                            memory_bytes,
-                            command: proc.command,
-                            cwd: proc.cwd,
-                            session_ids: proc.session_ids,
-                            started_at: proc.started_at,
-                        }
-                    })
-                    .collect();
-
-                PluginProcessGroup {
-                    plugin_id: snap.plugin_id,
-                    plugin_name: snap.plugin_name,
-                    running: snap.running,
-                    host_pid: snap.host_pid,
-                    host_memory_bytes,
-                    host_started_at: snap.host_started_at,
-                    processes,
-                }
+                build_plugin_process_group(
+                    snap,
+                    &table,
+                    &managed_root_pids,
+                    &all_host_pids,
+                    &mut mem_cache,
+                    &mut all_counted_pids,
+                )
             })
             .collect();
 
-        RunningProcessesReport::from_groups(groups)
+        let mut report = RunningProcessesReport::from_groups(groups);
+        report.total_memory_bytes = sum_counted_pid_memory(&all_counted_pids, &mem_cache);
+        report
     }
 
     /// Returns the deduplicated session IDs currently reported as attached to `(plugin_id, process_id)`.
@@ -285,6 +340,7 @@ mod tests {
             kind: WireManagedProcessKind::Session,
             pid,
             memory_bytes: mem,
+            child_process_count: pid.map(|_| 0),
             command: "agent-cli".into(),
             cwd: Some("/repo".into()),
             session_ids: vec!["s1".into()],
