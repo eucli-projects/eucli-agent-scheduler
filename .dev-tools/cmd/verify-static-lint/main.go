@@ -22,12 +22,6 @@ const (
 	lintTimeout   = 180 * time.Second
 )
 
-var skipLintDirs = map[string]bool{
-	".git": true, "node_modules": true, "dist": true, "dist-app": true,
-	"target": true, "vendor": true, ".tmp": true, ".cache": true,
-	".venv": true, ".pnpm": true, "management": true,
-}
-
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -89,7 +83,7 @@ func discoverGoModules(absRoot string) []goModuleTarget {
 			return walkErr
 		}
 		if d.IsDir() {
-			if p != absRoot && skipLintDirs[d.Name()] {
+			if p != absRoot && toolutil.IsIgnoredWalkDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -141,7 +135,7 @@ func checkGofmt(modDir string) error {
 			return walkErr
 		}
 		if d.IsDir() && p != modDir {
-			if skipLintDirs[d.Name()] || fileExists(filepath.Join(p, "go.mod")) {
+			if toolutil.IsIgnoredWalkDir(d.Name()) || fileExists(filepath.Join(p, "go.mod")) {
 				return filepath.SkipDir
 			}
 			return nil

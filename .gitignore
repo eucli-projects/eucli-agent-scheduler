@@ -10,6 +10,7 @@ Thumbs.db
 desktop.ini
 
 # === Overlay (eucli-test-base): 测试与验证产物 ===
+.ci-logs/
 dist/
 *.test
 *.out
