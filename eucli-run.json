@@ -13,6 +13,7 @@
     "atom-verify-ssot": "go -C .dev-tools run ./cmd/verify-ssot --root ..",
     "atom-verify-lint-baseline": "go -C .dev-tools run ./cmd/verify-lint-baseline --root ..",
     "atom-verify-timeout-baseline": "go -C .dev-tools run ./cmd/verify-timeout-baseline --root ..",
+    "atom-verify-testdata-static": "go -C .dev-tools run ./cmd/verify-testdata --root .. --static",
     "atom-test-system": "go -C .dev-tools run ./cmd/verify-test-system --root ..",
     "atom-test-devtools": "go -C .dev-tools test -count=1 ./...",
     "atom-verify-isolation": "go -C .dev-tools run ./cmd/verify-isolation --root ..",
@@ -27,7 +28,7 @@
     "atom-verify-build-cache": "go -C .dev-tools run ./cmd/verify-build-cache",
     "atom-verify-path-centralization": "go -C .dev-tools run ./cmd/verify-path-centralization",
     "testdata-list": "go -C .dev-tools run ./cmd/eucli-testdata list",
-    "verify-static": "go -C .dev-tools run ./cmd/run-actions --root .. --parallel fmt-check clippy atom-static-lint atom-secret-scan atom-doc-check atom-verify-ssot atom-verify-lint-baseline atom-verify-timeout-baseline atom-test-system",
+    "verify-static": "go -C .dev-tools run ./cmd/run-actions --root .. --parallel fmt-check clippy atom-static-lint atom-secret-scan atom-doc-check atom-verify-ssot atom-verify-lint-baseline atom-verify-timeout-baseline atom-verify-testdata-static atom-test-system",
     "verify-unit": "go -C .dev-tools run ./cmd/run-actions --root .. test atom-test-devtools",
     "verify-fast": "go -C .dev-tools run ./cmd/run-actions --root .. verify-static verify-unit",
     "verify-placeholders": "go -C .dev-tools run ./cmd/run-actions --root .. --parallel atom-verify-functional atom-verify-service-auth atom-verify-data-migration atom-verify-subprocess-safety atom-verify-security-policy atom-verify-build-cache atom-verify-path-centralization",
@@ -36,6 +37,7 @@
     "verify-all": "go -C .dev-tools run ./cmd/ci-route --root .. --action verify-all --local-action verify-all-local",
     "verify-all-local": "go -C .dev-tools run ./cmd/run-actions --root .. verify-static verify-unit verify-instances-local",
     "ci-status": "gh run list --limit 5",
-    "ci-watch": "gh run watch --interval 30 --exit-status"
+    "ci-watch": "gh run watch --interval 30 --exit-status",
+    "ci-logs-sync": "go -C .dev-tools run ./cmd/ci-logs --root .."
   }
 }

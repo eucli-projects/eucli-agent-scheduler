@@ -66,7 +66,7 @@ func checkFileSizeLimits(absRoot string) []toolutil.Finding {
 			return walkErr
 		}
 		if d.IsDir() {
-			if p != absRoot && sizeCheckSkipDirs[d.Name()] {
+			if p != absRoot && (toolutil.IsIgnoredWalkDir(d.Name()) || sizeCheckSkipDirs[d.Name()]) {
 				return filepath.SkipDir
 			}
 			return nil

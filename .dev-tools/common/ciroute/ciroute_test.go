@@ -187,3 +187,73 @@ func TestRerunExcludesAllPreviousRunIDsAndWatchesNewRun(t *testing.T) {
 		t.Fatalf("expected watch of run 103 with clamped interval 10, got %q", joinedWatch)
 	}
 }
+
+func TestOnRunCompleteCalledForCompletedAndFailedRuns(t *testing.T) {
+	const sha = "2222222222222222222222222222222222222222"
+	var captured []int64
+	fr := &fakeRunner{
+		onCapture: func(name string, args []string) (CommandResult, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case name == "git" && strings.Contains(joined, "status"):
+				return CommandResult{}, nil
+			case name == "git" && strings.Contains(joined, "symbolic-ref"):
+				return CommandResult{Stdout: "main\n"}, nil
+			case name == "git" && strings.Contains(joined, "rev-parse HEAD"):
+				return CommandResult{Stdout: sha + "\n"}, nil
+			case name == "git" && strings.Contains(joined, "ls-remote"):
+				return CommandResult{Stdout: sha + "\trefs/heads/main\n"}, nil
+			case name == "gh" && strings.Contains(joined, "run list"):
+				raw, _ := json.Marshal([]WorkflowRun{{DatabaseID: 555, HeadSHA: sha, Status: "completed", Conclusion: "failure"}})
+				return CommandResult{Stdout: string(raw)}, nil
+			case name == "gh" && strings.Contains(joined, "--log-failed"):
+				return CommandResult{Stdout: "boom\n"}, nil
+			}
+			return CommandResult{}, nil
+		},
+		onStream: func(string, []string, io.Writer, io.Writer) (int, error) { return 0, nil },
+	}
+	var out, errBuf bytes.Buffer
+	r := &Router{
+		Root:   ".",
+		Stdout: &out,
+		Stderr: &errBuf,
+		Runner: fr,
+		Getenv: func(string) string { return "" },
+		Wait:   func(context.Context, time.Duration) error { return nil },
+		Now:    time.Now,
+		OnRunComplete: func(_ context.Context, runID int64) {
+			captured = append(captured, runID)
+		},
+	}
+	code := r.Run(context.Background(), Options{Action: "verify-all"})
+	if code != ExitFailed {
+		t.Fatalf("expected ExitFailed to be preserved, got %d", code)
+	}
+	if len(captured) != 1 || captured[0] != 555 {
+		t.Fatalf("expected OnRunComplete(555), got %v", captured)
+	}
+}
+
+func TestOnRunCompleteNotCalledWhenWatchCanceledOrSpawnFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	r := &Router{
+		Root:   ".",
+		Stdout: &bytes.Buffer{},
+		Stderr: &bytes.Buffer{},
+		Runner: &fakeRunner{
+			onStream: func(string, []string, io.Writer, io.Writer) (int, error) {
+				return 1, context.Canceled
+			},
+		},
+		OnRunComplete: func(context.Context, int64) { called = true },
+	}
+	if code := r.watchRun(ctx, 777, 10); code != ExitFailed {
+		t.Fatalf("expected ExitFailed, got %d", code)
+	}
+	if called {
+		t.Fatal("OnRunComplete must NOT be invoked when watch was canceled or failed to spawn")
+	}
+}

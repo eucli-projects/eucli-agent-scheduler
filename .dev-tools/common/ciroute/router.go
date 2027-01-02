@@ -109,13 +109,14 @@ func (execRunner) LookPath(name string) (string, error) {
 
 // Router orchestrates preflight checks, run discovery/dispatch, and low-frequency watching.
 type Router struct {
-	Root   string
-	Stdout io.Writer
-	Stderr io.Writer
-	Runner CommandRunner
-	Getenv func(string) string
-	Wait   func(context.Context, time.Duration) error
-	Now    func() time.Time
+	Root          string
+	Stdout        io.Writer
+	Stderr        io.Writer
+	Runner        CommandRunner
+	Getenv        func(string) string
+	Wait          func(context.Context, time.Duration) error
+	Now           func() time.Time
+	OnRunComplete func(ctx context.Context, runID int64)
 }
 
 // NewRouter constructs a production Router using OS processes and wall clock.
@@ -278,6 +279,7 @@ func (r *Router) listMatchingRuns(ctx context.Context, workflow, branch, sha str
 func (r *Router) handleExistingRun(ctx context.Context, run WorkflowRun, opts Options) int {
 	if strings.EqualFold(run.Status, "completed") {
 		_, _ = r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr, "gh", "run", "view", strconv.FormatInt(run.DatabaseID, 10))
+		r.notifyRunComplete(ctx, run.DatabaseID)
 		if strings.EqualFold(run.Conclusion, "success") {
 			return ExitOK
 		}
@@ -323,11 +325,20 @@ func (r *Router) watchRun(ctx context.Context, runID int64, intervalSec int) int
 	idStr := strconv.FormatInt(runID, 10)
 	code, err := r.Runner.Stream(ctx, r.Root, r.Stdout, r.Stderr,
 		"gh", "run", "watch", idStr, "--interval", strconv.Itoa(intervalSec), "--exit-status")
+	if ctx.Err() == nil && err == nil {
+		r.notifyRunComplete(ctx, runID)
+	}
 	if err == nil && code == 0 {
 		return ExitOK
 	}
 	r.printFailedLogTail(ctx, runID)
 	return ExitFailed
+}
+
+func (r *Router) notifyRunComplete(ctx context.Context, runID int64) {
+	if r.OnRunComplete != nil && runID > 0 {
+		r.OnRunComplete(ctx, runID)
+	}
 }
 
 func (r *Router) printFailedLogTail(ctx context.Context, runID int64) {

@@ -92,11 +92,6 @@ func runGenerate(reg *testdatagen.Registry, args []string, stdout, stderr io.Wri
 	fs.SetOutput(stderr)
 	outDir := fs.String("out", "", "必填：外部输出目录路径")
 	repoRoot := fs.String("repo-root", ".", "受保护源码仓库根目录")
-	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stdout, "用法: eucli-testdata clean --out <DIR> [--repo-root <DIR>]")
-		fs.SetOutput(stdout)
-		fs.PrintDefaults()
-	}
 	preset := fs.String("preset", "", "场景预设名")
 	var topics multiString
 	fs.Var(&topics, "topic", "主题原子名（可重复或逗号分隔）")

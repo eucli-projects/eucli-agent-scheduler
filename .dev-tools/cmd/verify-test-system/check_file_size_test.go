@@ -88,6 +88,7 @@ func TestFileLineCountLimitRule(t *testing.T) {
 		writeLines(t, root, "data/catalog.json", "{\n", 2500)
 		writeLines(t, root, "Cargo.lock", "# lock\n", 2500)
 		writeLines(t, root, "node_modules/pkg/index.js", "", 2500)
+		writeLines(t, root, ".ci-logs/runs/r1/dump.py", "", 2500)
 		writeLines(t, root, "testdata/big_fixture.txt", "", 2500)
 
 		binPath := filepath.Join(root, "assets", "blob.dat")
